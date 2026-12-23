@@ -35,9 +35,10 @@ src/
   a `watch` channel (latest value wins, nothing is ever dropped), vanished ones are
   cancelled. On shutdown the registry waits for running `docker stop`s.
 - **Actor** owns the state machine (`stopped → starting → running → stopping`, `failed`).
-  Long operations (`docker start` + health probing, `docker stop`, reading Docker stats)
-  run in their own tasks so the actor keeps reacting to commands and events. The state is published as a
-  `GroupSnapshot` over a `watch` channel.
+  Long operations (`docker start` + health probing, `docker stop`, inspecting containers,
+  reading Docker stats) run in their own tasks so the actor keeps reacting to commands and
+  events. Only the first inspection after the actor starts is awaited. The state is
+  published as a `GroupSnapshot` over a `watch` channel.
 - **GroupHandle** is the interface for request paths: `touch()` (two atomics),
   `ensure_ready()` (waits on the `watch` channel), `request_wake()` (sets a flag and pokes
   the actor through a `Notify`; idempotent, never lost). `force_wake()` is the operator
@@ -66,7 +67,10 @@ src/
   bypass the pause.
 - Observation errors are not state: an `inspect` that fails for any reason other than
   "not found" keeps the last known state, so a Docker API hiccup never puts a busy group
-  to sleep. Inspects run in parallel with a 5 s bound each.
+  to sleep. Inspects run in parallel with a 5 s bound each, one round per group at a time.
+- An inspection never overrides newer knowledge: its answer for a container is dropped when
+  an event for that container arrived after it began, and a start, a stop or changed members
+  discard it as a whole. The actor then inspects again.
 - `failed` is left only by a new start attempt, which probes health. Containers that run
   but never became healthy do not make the group `running`; they are stopped once
   `idle_timeout` has elapsed, and `sds sleep` stops them right away.
