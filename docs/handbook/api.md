@@ -83,7 +83,9 @@ internet connection is needed and no third-party script runs in the admin origin
 Times are Unix milliseconds. The remaining time until sleep is
 `max(last_activity_ms, last_busy_ms) + idle_timeout - now_ms` (only while
 `state = running`; without `last_activity_ms`, `state_since_ms` takes its place). While
-`busy` is set there is none: the time starts when the load is over.
+`busy` is set there is none: the time starts when the load is over. With `busy_check` a
+result of zero or less means the group waits for a measurement without load, not that it
+is about to stop.
 
 `usage` is the average over the last 15 seconds: `cpu_millicores` (1000 = one core),
 `memory_bytes` (without the inactive page cache) and `net_bytes_per_sec` (received plus

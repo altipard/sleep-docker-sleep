@@ -110,14 +110,16 @@ impl GroupSnapshot {
     }
 
     /// Milliseconds until the idle timeout stops the group, relative to `now_epoch_ms`.
-    /// `None` unless the group is running, and while load keeps it awake.
+    /// `None` unless the group is running, and while load keeps it awake. With `busy_check`
+    /// also once the time is over: the stop then waits for a measurement without load.
     pub fn sleeps_in_ms(&self, now_epoch_ms: u64) -> Option<u64> {
         if self.state != StateKind::Running || self.busy.is_some() {
             return None;
         }
         let last = self.last_activity_ms.unwrap_or(self.state_since_ms).max(self.last_busy_ms.unwrap_or(0));
         let deadline = last.saturating_add(u64::try_from(self.settings.idle_timeout.as_millis()).unwrap_or(u64::MAX));
-        Some(deadline.saturating_sub(now_epoch_ms))
+        let left = deadline.saturating_sub(now_epoch_ms);
+        (left > 0 || !self.settings.busy_check).then_some(left)
     }
 }
 
@@ -125,6 +127,18 @@ impl GroupSnapshot {
 mod tests {
     use super::*;
     use crate::test_support;
+
+    #[test]
+    fn expired_time_is_hidden_while_the_stop_waits_for_a_measurement() {
+        let mut g = test_support::snapshot("g", StateKind::Running);
+        g.last_activity_ms = Some(1_000);
+        g.settings.idle_timeout = std::time::Duration::from_secs(10);
+        assert_eq!(g.sleeps_in_ms(11_000), Some(0));
+        g.settings.busy_check = true;
+        assert_eq!(g.sleeps_in_ms(10_999), Some(1));
+        assert_eq!(g.sleeps_in_ms(11_000), None);
+        assert_eq!(g.sleeps_in_ms(60_000), None);
+    }
 
     #[test]
     fn snapshots_of_an_older_daemon_still_parse() {

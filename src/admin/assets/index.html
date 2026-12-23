@@ -125,7 +125,9 @@
   function sleepsIn(g, now) {
     if (g.state !== 'running' || g.busy) return null;
     const last = Math.max(g.last_activity_ms || g.state_since_ms, g.last_busy_ms || 0);
-    return last + durMs(g.settings.idle_timeout) - now;
+    const left = last + durMs(g.settings.idle_timeout) - now;
+    // With busy_check the stop also waits for a measurement without load.
+    return left <= 0 && g.settings.busy_check ? null : left;
   }
   function durMs(h) {
     // humantime strings like "15m", "1h 30m", "90s"

@@ -547,7 +547,8 @@ impl Dashboard {
             .height(1);
         // A busy reason may use what the other columns (45), gaps (4), marker (2) and
         // borders (2) leave over.
-        let sleep_width = area.width.saturating_sub(53).max(15);
+        let sleep_width =
+            if groups.iter().any(|g| g.busy.is_some()) { area.width.saturating_sub(53).clamp(15, 30) } else { 15 };
         let rows: Vec<Row> = groups
             .iter()
             .map(|g| {
@@ -577,7 +578,7 @@ impl Dashboard {
             Constraint::Length(15),
             Constraint::Length(5),
             Constraint::Length(13),
-            Constraint::Length(if groups.iter().any(|g| g.busy.is_some()) { sleep_width.min(30) } else { 15 }),
+            Constraint::Length(sleep_width),
         ];
         let table = Table::new(rows, widths)
             .header(header)
@@ -1093,6 +1094,16 @@ mod tests {
         let wide = render(&mut dashboard, 140, 40, &groups);
         assert_eq!(count(&wide), 1);
         assert!(wide.iter().any(|l| l.contains("busy: web: 34%…")), "{}", wide.join("\n"));
+    }
+
+    #[test]
+    fn long_busy_reason_is_cut_with_an_ellipsis_in_the_widest_column() {
+        let mut groups = busy_groups();
+        groups[0].busy = Some("shop-transcode-worker-1: 134% CPU".into());
+        let source = FakeSource { groups: groups.clone(), logs: vec![], problem: None };
+        // Stacked at 95 columns: the table could give the column 42, its limit is 30.
+        let screen = render(&mut Dashboard::new(Box::new(source)), 95, 24, &groups);
+        assert!(screen.iter().any(|l| l.contains("busy: shop-transcode-worker-1…")), "{}", screen.join("\n"));
     }
 
     #[test]
