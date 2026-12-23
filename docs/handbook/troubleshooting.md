@@ -23,6 +23,7 @@ First step, always: `sds check` (configuration and discovery) and `sds status --
 | 503 "Busy" | more than `max_waiters` requests waiting at once | raise the value or use `wake = page` |
 | requests hang exactly `hold_timeout` and end in 503 | start time exceeds `hold_timeout` | `wake = page` for this group or raise `hold_timeout` (and the proxy timeout) |
 | web overview "token required" | `admin.token` is set and the prompt was cancelled or the token is wrong | reload the page, enter the token; the page then polls every 2 s |
+| web overview "this token cannot be sent" | the entered token contains characters outside printable ASCII, which `sds` does not accept in a header | check for a typo or a pasted special character; if `admin.token` itself contains one, change it |
 | web overview "disconnected" | the daemon is not reachable | the page reconnects on its own; check that `sds` runs |
 | `proxy not started: bind … address in use` | port for the native proxy is taken | the container still publishes the port itself; move it to `127.0.0.1:<other port>` |
 | container starts by itself after a host reboot | `restart: always` | intended; `sds` detects `running` and puts it to sleep again after `idle_timeout` |

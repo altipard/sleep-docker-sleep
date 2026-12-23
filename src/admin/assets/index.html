@@ -430,7 +430,13 @@
   // ----- connection ------------------------------------------------------------------------
 
   let token = null;
-  try { token = sessionStorage.getItem('sds.token'); } catch (e) {}
+  // fetch throws on characters above U+00FF, and sds reads only printable ASCII from a header.
+  let unsendable = false;
+  const sendable = (t) => /^[\x20-\x7e]+$/.test(t);
+  try {
+    token = sessionStorage.getItem('sds.token');
+    if (token && !sendable(token)) { token = null; unsendable = true; sessionStorage.removeItem('sds.token'); }
+  } catch (e) {}
   function headers() { return token ? { 'X-SDS-Token': token } : {}; }
 
   async function act(action, group) {
@@ -441,7 +447,13 @@
   }
 
   function askToken() {
-    const t = prompt('This sds instance requires a token (admin.token in sds.toml):');
+    let t;
+    // Cancelling returns null and ends the loop.
+    do {
+      t = prompt((unsendable ? 'This token cannot be sent: it contains characters outside printable ASCII.\n' : '') +
+        'This sds instance requires a token (admin.token in sds.toml):');
+      unsendable = !!t && !sendable(t);
+    } while (unsendable);
     if (t) { token = t; try { sessionStorage.setItem('sds.token', t); } catch (e) {} connect(); }
   }
 
