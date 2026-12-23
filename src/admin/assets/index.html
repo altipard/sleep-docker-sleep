@@ -350,7 +350,7 @@
         '<section><h3>Requests while this page is open</h3>' + requests(g, now) + '</section>' +
         '<section data-p="d:e" style="margin-top:18px"><h3>Latest events</h3>' + (evs ? '<ul>' + evs + '</ul>' : '<div class="sub">No events for this group.</div>') + '</section>' +
         '<section data-p="d:t" style="margin-top:18px"><h3>Since sds started</h3><div class="sub">' + g.requests_total + ' requests' + (g.inflight ? ' (' + g.inflight + ' open)' : '') + ' · ' + g.wakes_total + ' wakes · ' + g.sleeps_total + ' sleeps</div></section>' +
-        '<section data-p="d:u" style="margin-top:18px"><h3>Forward-auth URL</h3><div class="mono">' + esc(location.origin) + '/_sds/check/' + esc(g.name) + '</div></section>' +
+        '<section data-p="d:u" style="margin-top:18px"><h3>Forward-auth URL</h3><div class="mono">' + esc(location.origin) + '/_sds/check/' + esc(encodeURIComponent(g.name)) + '</div></section>' +
       '</div>' +
       '<section><div class="head"><h3>Effective settings</h3><span data-p="d:c"><button type="button" id="c-' + id + '" data-copy data-g="' + esc(g.name) + '">' + (copied && copied.group === g.name ? copied.text : 'Copy labels') + '</button></span></div>' +
         '<pre data-p="d:s">' + esc(l.own) + '</pre>' +
