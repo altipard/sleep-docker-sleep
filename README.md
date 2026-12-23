@@ -153,11 +153,13 @@ group, plus health, recent events and a request sparkline for the selected one. 
 
 ### The same in the browser
 
-The web overview at `http://127.0.0.1:9900/` shows groups, counters and the event log live,
-with buttons for wake, sleep, hold and release.
+The web overview at `http://127.0.0.1:9900/` shows every group live: what keeps it awake or
+when it sleeps, CPU and memory, and roughly how much memory sleep has freed. Buttons wake,
+sleep, hold and release a group; a click on a row shows its containers, events and settings,
+ready to copy as labels.
 
 <p align="center">
-  <img src="assets/screenshots/overview.png" alt="The sds web overview: groups with their state, request counters and the time until they fall asleep" width="900">
+  <img src="assets/screenshots/overview.png" alt="The sds web overview: a summary of sleeping groups and freed memory, a table of groups with state, CPU, memory, last request and time until sleep, and the event log" width="900">
 </p>
 
 ### Containers opt in with a label
