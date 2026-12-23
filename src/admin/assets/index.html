@@ -141,9 +141,9 @@
 </header>
 <main>
   <dl class="card" id="metrics" aria-label="Summary"></dl>
-  <section class="card" aria-labelledby="h-groups">
+  <section class="card" aria-labelledby="title-groups">
     <div class="bar">
-      <h2 id="h-groups">Groups</h2>
+      <h2 id="title-groups">Groups</h2>
       <span class="sub" id="shown" role="status"></span>
       <label><span>Filter</span><input id="q" type="search" placeholder="group or container" autocomplete="off" spellcheck="false"></label>
       <label><span>State</span><select id="f">
@@ -152,16 +152,16 @@
     </div>
     <div id="warnings"></div>
     <!-- Explicit roles: the narrow layout changes `display`, which drops table semantics in some browsers. -->
-    <table id="grid" role="table" aria-labelledby="h-groups">
+    <table id="grid" role="table" aria-labelledby="title-groups">
       <thead role="rowgroup">
         <tr role="row"><th role="columnheader">Group</th><th role="columnheader">State</th><th role="columnheader" class="num" title="100% = one core">CPU</th><th role="columnheader" class="num">Memory</th><th role="columnheader">Last request</th><th role="columnheader">Sleeps in</th><th role="columnheader">Actions</th></tr>
       </thead>
       <tbody id="groups" role="rowgroup"><tr class="none" role="row"><td role="cell" colspan="7" class="empty">Loading…</td></tr></tbody>
     </table>
   </section>
-  <section class="card" aria-labelledby="h-events">
-    <h2 id="h-events">Events</h2>
-    <div id="log" tabindex="0" role="region" aria-labelledby="h-events"><div class="empty">No events yet.</div></div>
+  <section class="card" aria-labelledby="title-events">
+    <h2 id="title-events">Events</h2>
+    <div id="log" tabindex="0" role="region" aria-labelledby="title-events"><div class="empty">No events yet.</div></div>
   </section>
 </main>
 <script>
@@ -329,10 +329,10 @@
     const v = Array.from({ length: BARS }, (_, i) => h.buckets.get(end - BARS + 1 + i) || 0);
     const peak = Math.max(...v);
     const text = h.sum + (h.sum === 1 ? ' request' : ' requests') + ' since ' + fmtTime(h.since) + (peak ? ', peak ' + peak + ' per 10 s' : '');
-    return '<div class="sub">' + text + '</div>' + (peak
+    return '<div class="sub" data-p="d:r">' + text + '</div><div data-p="d:b">' + (peak
       ? '<svg class="bars" viewBox="0 0 ' + BARS * 4 + ' 36" preserveAspectRatio="none" aria-hidden="true">' +
         v.map((n, i) => n ? '<rect x="' + i * 4 + '" y="' + (36 - n / peak * 34) + '" width="3" height="' + n / peak * 34 + '"/>' : '').join('') + '</svg>' +
-        '<div class="sub axis"><span>5 min ago</span><span>now</span></div>' : '');
+        '<div class="sub axis"><span>5 min ago</span><span>now</span></div>' : '') + '</div>';
   }
 
   function details(g, now, id) {
@@ -347,7 +347,7 @@
         ? '<table class="inner" role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader">Name</th><th role="columnheader">State</th><th role="columnheader">Health</th><th role="columnheader" class="num">CPU</th><th role="columnheader" class="num">Memory</th><th role="columnheader" class="num">Network</th></tr></thead><tbody role="rowgroup">' + members + '</tbody></table>'
         : '<div class="sub">No containers in this group.</div>') + '</section>' +
       '<div class="cols"><div>' +
-        '<section data-p="d:r"><h3>Requests while this page is open</h3>' + requests(g, now) + '</section>' +
+        '<section><h3>Requests while this page is open</h3>' + requests(g, now) + '</section>' +
         '<section data-p="d:e" style="margin-top:18px"><h3>Latest events</h3>' + (evs ? '<ul>' + evs + '</ul>' : '<div class="sub">No events for this group.</div>') + '</section>' +
         '<section data-p="d:t" style="margin-top:18px"><h3>Since sds started</h3><div class="sub">' + g.requests_total + ' requests' + (g.inflight ? ' (' + g.inflight + ' open)' : '') + ' · ' + g.wakes_total + ' wakes · ' + g.sleeps_total + ' sleeps</div></section>' +
         '<section data-p="d:u" style="margin-top:18px"><h3>Forward-auth URL</h3><div class="mono">' + esc(location.origin) + '/_sds/check/' + esc(g.name) + '</div></section>' +
@@ -355,7 +355,7 @@
       '<section><div class="head"><h3>Effective settings</h3><span data-p="d:c"><button type="button" id="c-' + id + '" data-copy data-g="' + esc(g.name) + '">' + (copied && copied.group === g.name ? copied.text : 'Copy labels') + '</button></span></div>' +
         '<pre data-p="d:s">' + esc(l.own) + '</pre>' +
         '<div data-p="d:d">' + (l.same ? '<div class="sub">Defaults of this daemon, not copied:</div><pre class="same">' + esc(l.same) + '</pre>' : '') + '</div>' +
-        '<div class="sub">Read-only. ' + (g.source === 'config' ? 'Set in sds.toml under the same names, without the sds. prefix.' : 'Set as container labels.') + '</div></section>' +
+        '<div class="sub">Read-only. ' + (g.source === 'config' ? 'In sds.toml the names have no sds. prefix; sds.enable and sds.group exist only as labels.' : 'Set as container labels.') + '</div></section>' +
       '</div></td></tr>';
   }
 
@@ -380,9 +380,21 @@
         : 'No groups discovered. Add <code>sds.enable=true</code> labels or a <code>[groups.*]</code> entry.') + '</td></tr>');
   }
 
+  // Add new events on top and drop old ones at the end; the entries between stay untouched,
+  // so a text selection survives.
+  let logged = [];
   function renderLog() {
-    patch($('#log'), '<div data-p="log">' + (status.events.length ? status.events.slice().reverse().map((ev) => '<div class="ev ' + esc(ev.kind) + '"><time>' + fmtTime(ev.ts_ms) + '</time><span class="g">' + esc(ev.group) + '</span><span class="k">' + esc(ev.kind) + '</span>' + esc(ev.message) + '</div>').join('')
-      : '<div class="empty">No events yet.</div>') + '</div>');
+    const log = $('#log');
+    const next = status.events.map((ev) => '<div class="ev ' + esc(ev.kind) + '"><time>' + fmtTime(ev.ts_ms) + '</time><span class="g">' + esc(ev.group) + '</span><span class="k">' + esc(ev.kind) + '</span>' + esc(ev.message) + '</div>').reverse();
+    let added = 0;
+    while (!next.slice(added).every((html, i) => html === logged[i])) added++;
+    if (next.length) {
+      log.insertAdjacentHTML('afterbegin', next.slice(0, added).join(''));
+      while (log.children.length > next.length) log.lastElementChild.remove();
+    } else if (logged.length) {
+      log.innerHTML = '<div class="empty">No events yet.</div>';
+    }
+    logged = next;
   }
 
   // ----- interaction -----------------------------------------------------------------------
