@@ -16,57 +16,116 @@
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
-  header { display: flex; align-items: center; gap: 16px; padding: 14px 24px; border-bottom: 1px solid var(--border); background: var(--card); position: sticky; top: 0; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; padding: 14px 24px; border-bottom: 1px solid var(--border); background: var(--card); }
   header .logo { width: 32px; height: 32px; flex: none; }
   header h1 { font-size: 16px; margin: 0; font-weight: 600; }
   header h1 span { color: var(--muted); font-weight: 400; }
-  header .meta { margin-left: auto; color: var(--muted); font-size: 12px; display: flex; gap: 16px; }
-  header .meta a { color: var(--accent); text-decoration: none; }
+  header .meta { margin-left: auto; color: var(--muted); font-size: 12px; display: flex; flex-wrap: wrap; gap: 0 16px; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--idle); margin-right: 6px; vertical-align: middle; }
-  .dot.live { background: var(--ok); }
-  main { padding: 20px 24px; display: grid; gap: 20px; grid-template-columns: minmax(0, 2fr) minmax(300px, 1fr); }
-  @media (max-width: 960px) { main { grid-template-columns: 1fr; } }
+  .dot.live, .dot.running { background: var(--ok); }
+  .dot.starting, .dot.stopping { background: var(--warn); }
+  .dot.failed { background: var(--bad); }
+  .dot.held { background: transparent; border: 2px solid var(--warn); }
+  main { padding: 20px 24px; display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr) 300px; align-items: start; }
+  @media (max-width: 1380px) { main { grid-template-columns: minmax(0, 1fr); } }
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
-  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+  .card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 0; }
+  .card > h2, .bar { padding: 12px 16px; border-bottom: 1px solid var(--border); }
+  .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  .bar h2 { margin-right: auto; }
+  .bar label { color: var(--muted); font-size: 12px; }
+  .bar input, .bar select { font: inherit; font-size: 13px; margin-left: 6px; padding: 3px 8px; border: 1px solid var(--muted); border-radius: 6px; background: var(--card); color: var(--fg); }
+  .bar input { width: 170px; }
+  #metrics { grid-column: 1 / -1; margin: 0; padding: 10px 16px; display: flex; flex-wrap: wrap; gap: 4px 40px; }
+  #metrics:empty { display: none; }
+  #metrics dt, #metrics dd { display: inline; margin: 0; }
+  #metrics dt { color: var(--muted); margin-right: 6px; }
+  #metrics b { font-weight: 600; font-variant-numeric: tabular-nums; }
   table { width: 100%; border-collapse: collapse; }
   th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
-  th { font-size: 12px; color: var(--muted); font-weight: 500; }
-  tr:last-child td { border-bottom: 0; }
+  th { font-size: 12px; color: var(--muted); font-weight: 500; white-space: nowrap; }
+  tr:last-child > td { border-bottom: 0; }
   tr.group { cursor: pointer; }
   tr.group:hover { background: var(--row); }
-  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 600; color: #fff; background: var(--idle); }
-  .badge.running { background: var(--ok); }
-  .badge.starting, .badge.stopping { background: var(--warn); }
-  .badge.failed { background: var(--bad); }
-  .badge.held { background: transparent; color: var(--warn); border: 1px solid var(--warn); margin-left: 4px; }
-  .name { font-weight: 600; }
-  .sub { color: var(--muted); font-size: 12px; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .toggle { border: 0; padding: 0; background: none; color: inherit; font-size: 14px; font-weight: 600; text-align: left; overflow-wrap: anywhere; display: flex; }
+  .toggle::before { content: "▸"; flex: 0 0 17px; color: var(--muted); font-weight: 400; }
+  .toggle[aria-expanded="true"]::before { content: "▾"; }
+  #grid > thead th:first-child { width: 21%; }
+  /* Tables ignore min-width on cells; a spacer keeps the state readable on one line. */
+  #grid > thead th:nth-child(2)::after { content: ""; display: block; width: 212px; }
+  td.g .sub { margin-left: 17px; }
+  .sub { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+  .mono, pre, code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
   .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .time { font-variant-numeric: tabular-nums; }
+  tr.group > .num, tr.group > .time { white-space: nowrap; }
   button { font: inherit; font-size: 12px; padding: 4px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--card); color: var(--fg); cursor: pointer; }
-  button:hover { border-color: var(--accent); color: var(--accent); }
+  button:hover:enabled { border-color: var(--accent); color: var(--accent); }
   button:disabled { opacity: .4; cursor: default; }
   .actions { white-space: nowrap; }
-  .warn { color: var(--warn); }
+  .actions button[data-act="hold"], .actions button[data-act="release"] { min-width: 66px; }
   .bad { color: var(--bad); }
-  .members { margin: 4px 0 0; padding: 0; list-style: none; }
-  .members li::before { content: "●"; margin-right: 6px; color: var(--idle); }
-  .members li.up::before { color: var(--ok); }
-  .members li.unhealthy::before { color: var(--bad); }
-  .details td { background: var(--row); }
-  .details dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 16px; margin: 0; }
-  .details dt { color: var(--muted); }
-  .details dd { margin: 0; }
+  .mark { color: var(--warn); }
+  .details > td { background: var(--row); padding: 14px 16px 16px 29px; }
+  .details h3 { font-size: 12px; font-weight: 600; margin: 0 0 4px; }
+  .details section { min-width: 0; }
+  .cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px 28px; margin-top: 18px; }
+  .inner { font-size: 13px; }
+  .inner th, .inner td { padding: 4px 12px 4px 0; overflow-wrap: anywhere; }
+  .inner th:last-child, .inner td:last-child { padding-right: 0; }
+  .bars { display: block; width: 100%; height: 36px; border-bottom: 1px solid var(--muted); fill: var(--muted); }
+  .axis { display: flex; justify-content: space-between; }
+  .details ul { list-style: none; margin: 0; padding: 0; font-size: 12px; overflow-wrap: anywhere; }
+  pre { margin: 4px 0 6px; padding: 8px 10px; background: var(--card); border: 1px solid var(--border); border-radius: 6px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  pre.same { background: none; border-color: transparent; color: var(--muted); padding-top: 0; }
+  .head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
   #log { max-height: 70vh; overflow: auto; }
-  #log .ev { padding: 8px 16px; border-bottom: 1px solid var(--border); font-size: 12px; }
+  #log:focus-visible { outline-offset: -2px; }
+  #log .ev { padding: 8px 16px; border-bottom: 1px solid var(--border); font-size: 12px; overflow-wrap: anywhere; }
   #log .ev:last-child { border-bottom: 0; }
-  #log time { color: var(--muted); margin-right: 8px; font-variant-numeric: tabular-nums; }
+  time { color: var(--muted); margin-right: 8px; font-variant-numeric: tabular-nums; }
   #log .g { font-weight: 600; margin-right: 6px; }
-  #log .k { color: var(--muted); margin-right: 6px; }
+  .k { color: var(--muted); margin-right: 6px; }
   #log .ev.start_failed, #log .ev.stop_failed, #log .ev.warning { color: var(--bad); }
   .empty { padding: 24px 16px; color: var(--muted); text-align: center; }
   #warnings { padding: 0 16px; }
-  #warnings p { margin: 10px 0; }
+  #warnings p { margin: 10px 0; overflow-wrap: anywhere; }
+
+  /* Narrow: every group becomes a block, cells carry their column name. */
+  @media (max-width: 1060px) {
+    header { padding: 12px 16px; }
+    header .meta { margin-left: 0; }
+    main { padding: 12px; gap: 12px; }
+    .bar h2 { width: 100%; }
+    #metrics { flex-direction: column; }
+    #grid > thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+    #grid, #grid > tbody, tr.details, tr.details > td, tr.none, tr.none > td { display: block; }
+    tr.group { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 12px; padding: 12px 16px; border-bottom: 1px solid var(--border); }
+    tr.group:last-child { border-bottom: 0; }
+    tr.group > td { border: 0; padding: 0; text-align: left; }
+    tr.group > .g, tr.group > .st, tr.group > .actions { grid-column: 1 / -1; }
+    tr.group > .st { padding-left: 17px; }
+    tr.group > [data-l] { padding-left: 17px; white-space: normal; }
+    tr.group > [data-l]::before { content: attr(data-l); display: block; color: var(--muted); font-size: 12px; }
+    tr.group > .actions { padding: 4px 0 0 17px; }
+    .actions button { padding: 7px 14px; }
+    .details > td { padding: 14px 16px; }
+    .cols { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 520px) {
+    .bar label { display: flex; width: 100%; align-items: center; }
+    .bar label > :first-child { width: 44px; }
+    .bar input, .bar select { flex: 1; min-width: 0; width: auto; }
+    .inner { font-size: 12px; }
+    .inner, .inner thead, .inner tbody { display: block; }
+    .inner tr { display: grid; grid-template-columns: 4fr 5fr 3fr 5fr 6fr; padding: 4px 0; border-bottom: 1px solid var(--border); }
+    .inner tbody tr:last-child { border-bottom: 0; }
+    .inner th, .inner td { border: 0; padding: 0; overflow-wrap: normal; }
+    .inner th:first-child, .inner td:first-child { grid-column: 1 / -1; overflow-wrap: anywhere; }
+  }
 </style>
 </head>
 <body>
@@ -81,19 +140,28 @@
   </div>
 </header>
 <main>
-  <section class="card">
-    <h2>Groups</h2>
+  <dl class="card" id="metrics" aria-label="Summary"></dl>
+  <section class="card" aria-labelledby="h-groups">
+    <div class="bar">
+      <h2 id="h-groups">Groups</h2>
+      <span class="sub" id="shown" role="status"></span>
+      <label><span>Filter</span><input id="q" type="search" placeholder="group or container" autocomplete="off" spellcheck="false"></label>
+      <label><span>State</span><select id="f">
+        <option value="all">all</option><option value="awake">awake</option><option value="asleep">asleep</option><option value="attention">attention</option>
+      </select></label>
+    </div>
     <div id="warnings"></div>
-    <table>
-      <thead>
-        <tr><th>Group</th><th>State</th><th>Containers</th><th class="num">Requests</th><th>Last request</th><th>Sleeps in</th><th></th></tr>
+    <!-- Explicit roles: the narrow layout changes `display`, which drops table semantics in some browsers. -->
+    <table id="grid" role="table" aria-labelledby="h-groups">
+      <thead role="rowgroup">
+        <tr role="row"><th role="columnheader">Group</th><th role="columnheader">State</th><th role="columnheader" class="num" title="100% = one core">CPU</th><th role="columnheader" class="num">Memory</th><th role="columnheader">Last request</th><th role="columnheader">Sleeps in</th><th role="columnheader">Actions</th></tr>
       </thead>
-      <tbody id="groups"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
+      <tbody id="groups" role="rowgroup"><tr class="none" role="row"><td role="cell" colspan="7" class="empty">Loading…</td></tr></tbody>
     </table>
   </section>
-  <section class="card">
-    <h2>Events</h2>
-    <div id="log"><div class="empty">No events yet.</div></div>
+  <section class="card" aria-labelledby="h-events">
+    <h2 id="h-events">Events</h2>
+    <div id="log" tabindex="0" role="region" aria-labelledby="h-events"><div class="empty">No events yet.</div></div>
   </section>
 </main>
 <script>
@@ -101,34 +169,26 @@
   const $ = (s) => document.querySelector(s);
   const open = new Set();
   let status = null;
-  let token = null;
-  try { token = sessionStorage.getItem('sds.token'); } catch (e) {}
+  let copied = null;
 
-  function headers() { return token ? { 'X-SDS-Token': token } : {}; }
+  // ----- formatting --------------------------------------------------------------------
 
-  function fmtAge(ms, now) {
-    if (!ms) return '—';
-    let s = Math.max(0, Math.round((now - ms) / 1000));
-    if (s < 60) return s + 's ago';
-    if (s < 3600) return Math.floor(s / 60) + 'm ' + (s % 60) + 's ago';
-    return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm ago';
-  }
+  function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
   function fmtDur(ms) {
     if (ms == null) return '—';
-    let s = Math.max(0, Math.round(ms / 1000));
+    const s = Math.max(0, Math.round(ms / 1000));
     if (s < 60) return s + 's';
     if (s < 3600) return Math.floor(s / 60) + 'm ' + (s % 60) + 's';
     return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
   }
+  function fmtAge(ms, now) { return ms ? fmtDur(now - ms) + ' ago' : '—'; }
   function fmtTime(ms) { return new Date(ms).toLocaleTimeString(); }
-  function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
-  function sleepsIn(g, now) {
-    if (g.state !== 'running' || g.busy) return null;
-    const last = Math.max(g.last_activity_ms || g.state_since_ms, g.last_busy_ms || 0);
-    const left = last + durMs(g.settings.idle_timeout) - now;
-    // With busy_check the stop also waits for a measurement without load.
-    return left <= 0 && g.settings.busy_check ? null : left;
+  function fmtCpu(mc) { return (mc > 0 && mc < 10 ? (mc / 10).toFixed(1) : Math.round(mc / 10)) + '%'; }
+  function fmtMem(b) {
+    const mib = b / 1048576;
+    return mib >= 1024 ? (mib / 1024).toFixed(1) + ' GiB' : (mib > 0 && mib < 10 ? mib.toFixed(1) : Math.round(mib)) + ' MiB';
   }
+  function fmtNet(b) { return b == null ? 'not measurable' : Math.round(b / 1024) + ' KiB/s'; }
   function durMs(h) {
     // humantime strings like "15m", "1h 30m", "90s"
     let total = 0;
@@ -138,56 +198,233 @@
     return total;
   }
 
+  // ----- derived from the status document -------------------------------------------------
+
+  function sleepsIn(g, now) {
+    if (g.state !== 'running' || g.busy || g.inflight) return null;
+    const last = Math.max(g.last_activity_ms || g.state_since_ms, g.last_busy_ms || 0);
+    const left = last + durMs(g.settings.idle_timeout) - now;
+    // With busy_check the stop also waits for a measurement without load.
+    return left <= 0 && g.settings.busy_check ? null : left;
+  }
+  const isHeld = (g) => g.held && (g.state === 'stopped' || g.state === 'failed');
+  function stateText(g) {
+    if (isHeld(g)) return 'held';
+    if (g.state === 'stopped') return 'asleep';
+    if (g.state !== 'running') return g.state + (g.held ? ', then held' : '');
+    if (g.held) return 'awake, held';
+    if (g.busy) return 'awake: busy (' + g.busy + ')';
+    if (g.inflight) return 'awake: ' + g.inflight + (g.inflight === 1 ? ' request open' : ' requests open');
+    return 'awake';
+  }
+  const matches = {
+    all: () => true,
+    awake: (g) => ['running', 'starting', 'stopping'].includes(g.state),
+    asleep: (g) => g.state === 'stopped',
+    attention: (g) => g.state === 'failed' || !!g.last_error || g.warnings.length > 0 || g.members.some((m) => m.health === 'unhealthy'),
+  };
+
+  // Requests per 10 s for the last 5 minutes, counted from the moment the page was opened.
+  const BUCKET = 10e3, BARS = 30;
+  const history = new Map();
+  function record(g, now) {
+    const h = history.get(g.name);
+    if (!h) { history.set(g.name, { since: now, last: g.requests_total, sum: 0, buckets: new Map() }); return; }
+    // A smaller total means sds restarted and counts from zero again.
+    const n = g.requests_total < h.last ? g.requests_total : g.requests_total - h.last;
+    const b = Math.floor(now / BUCKET);
+    h.last = g.requests_total;
+    h.sum += n;
+    // Requests during a lost connection have no known time.
+    if (n && live) h.buckets.set(b, (h.buckets.get(b) || 0) + n);
+    for (const k of h.buckets.keys()) if (k <= b - BARS) h.buckets.delete(k);
+  }
+
+  function ingest(next) {
+    next._received = Date.now();
+    status = next;
+    status.groups.forEach((g) => record(g, status.now_ms));
+    render();
+    renderLog();
+  }
+
+  // ----- rendering -------------------------------------------------------------------------
+
+  // Replace only the [data-p] parts that changed: a rebuild every second would drop the
+  // keyboard focus and any text selection.
+  function patch(target, html) {
+    const t = document.createElement('template');
+    t.innerHTML = html;
+    const parts = (n) => [...n.querySelectorAll('[data-p]')];
+    const a = parts(target), b = parts(t.content);
+    const focus = target.contains(document.activeElement) ? document.activeElement : null;
+    if (a.length && a.length === b.length && a.every((n, i) => n.dataset.p === b[i].dataset.p)) {
+      a.forEach((n, i) => { if (n.innerHTML !== b[i].innerHTML) n.replaceChildren(...b[i].childNodes); });
+    } else {
+      target.replaceChildren(t.content);
+    }
+    if (!focus || focus.isConnected) return;
+    const again = document.getElementById(focus.id);
+    // An action may disable its own button; keep the focus in the same row.
+    const el = again && !again.disabled ? again : document.getElementById('t-' + encodeURIComponent(focus.dataset.g || ''));
+    if (el) el.focus();
+  }
+
+  function renderMetrics() {
+    const asleep = status.groups.filter((g) => g.state === 'stopped');
+    const running = status.groups.filter((g) => g.state === 'running');
+    const sum = (list, f) => list.reduce((n, x) => n + f(x), 0);
+    const known = asleep.filter((g) => g.last_usage), measured = running.filter((g) => g.usage);
+    const freed = !asleep.length ? 'none' : !known.length ? 'unknown' : '~' + fmtMem(sum(known, (g) => g.last_usage.memory_bytes));
+    const lacking = asleep.length - known.length, pending = running.length - measured.length;
+    const now = !running.length ? 'nothing' : !measured.length ? 'not measured yet'
+      : fmtMem(sum(measured, (g) => g.usage.memory_bytes)) + ', ' + fmtCpu(sum(measured, (g) => g.usage.cpu_millicores)) + ' CPU';
+    patch($('#metrics'),
+      '<div data-p="asleep"><dt>Asleep</dt><dd><b>' + asleep.length + ' of ' + status.groups.length + '</b> groups</dd></div>' +
+      '<div data-p="freed"><dt>Memory freed</dt><dd><b>' + freed + '</b> <span class="sub">estimate: last measurement before sleep' + (lacking ? '; ' + lacking + ' unknown' : '') + '</span></dd></div>' +
+      '<div data-p="now"><dt>Running groups use</dt><dd><b>' + now + '</b> <span class="sub">100% = one core' + (pending ? '; ' + pending + ' not measured yet' : '') + '</span></dd></div>');
+  }
+
+  function row(g, now) {
+    const id = encodeURIComponent(g.name), name = esc(g.name), left = sleepsIn(g, now), isOpen = open.has(g.name);
+    const btn = (slot, act, label, off) => '<button type="button" id="' + slot + '-' + id + '" data-act="' + act + '" data-g="' + name + '" aria-label="' + label + ' ' + name + '"' + (off ? ' disabled' : '') + '>' + label + '</button>';
+    const mem = g.usage ? fmtMem(g.usage.memory_bytes)
+      : g.state !== 'stopped' ? '—'
+      : '<span class="sub">' + (g.last_usage ? '~' + fmtMem(g.last_usage.memory_bytes) + ' freed' : 'freed: unknown') + '</span>';
+    return '<tr class="group" role="row" data-g="' + name + '">' +
+      '<td class="g" role="cell" data-p="g:' + name + '"><button type="button" class="toggle" id="t-' + id + '" data-g="' + name + '" aria-expanded="' + isOpen + '"' + (isOpen ? ' aria-controls="d-' + id + '"' : '') + '>' + name + '</button>' +
+        '<div class="sub">' + esc(g.source) + ' · idle ' + esc(g.settings.idle_timeout) + ' · ' + g.members.length + (g.members.length === 1 ? ' container' : ' containers') + '</div>' +
+        g.warnings.map((w) => '<div class="sub"><span class="mark">⚠</span> ' + esc(w) + '</div>').join('') + '</td>' +
+      '<td class="st" role="cell" data-p="s"><span class="dot ' + (isHeld(g) ? 'held' : esc(g.state)) + '"></span>' + esc(stateText(g)) +
+        (g.last_error ? '<div class="sub bad">' + esc(g.last_error) + '</div>' : '') +
+        '<div class="sub">since ' + fmtTime(g.state_since_ms) + '</div></td>' +
+      '<td class="num" role="cell" data-l="CPU" data-p="c">' + (g.usage ? fmtCpu(g.usage.cpu_millicores) : '—') + '</td>' +
+      '<td class="num" role="cell" data-l="Memory" data-p="m">' + mem + '</td>' +
+      '<td class="time" role="cell" data-l="Last request" data-p="l">' + fmtAge(g.last_activity_ms, now) + '</td>' +
+      '<td class="time" role="cell" data-l="Sleeps in" data-p="i">' + (left != null ? fmtDur(left) : g.state !== 'running' ? '—' : '<span class="sub">' + (g.busy ? 'not while busy' : g.inflight ? 'not while open' : 'after load check') + '</span>') + '</td>' +
+      '<td class="actions" role="cell" data-p="a">' +
+        btn('w', 'wake', 'Wake', g.held || g.state === 'running' || g.state === 'starting') + ' ' +
+        btn('s', 'sleep', 'Sleep', g.state !== 'running') + ' ' +
+        (g.held ? btn('h', 'release', 'Release') : btn('h', 'hold', 'Hold')) + '</td></tr>' +
+      (isOpen ? details(g, now, id) : '');
+  }
+
+  // The labels that reproduce this group (`own`), and the settings that equal the defaults of
+  // the daemon. An older daemon does not report its defaults: then every value is `own`.
+  function labels(g) {
+    const s = g.settings, d = status.defaults;
+    // Compose interpolates `$`, so a literal one is doubled.
+    const line = (k, v) => 'sds.' + k + ': ' + JSON.stringify(String(v)).replace(/\$/g, '$$$$');
+    const own = [line('enable', true), line('group', g.name)], same = [];
+    for (const k of ['idle_timeout', 'start_timeout', 'stop_timeout', 'start_grace', 'health', 'wake', 'hold_timeout', 'max_waiters', 'busy_check', 'busy_cpu', 'busy_net']) {
+      if (s[k] != null) (d && d[k] === s[k] ? same : own).push(line(k, s[k]));
+    }
+    // The proxy labels only work together.
+    if (s.proxy) (d && JSON.stringify(d.proxy) === JSON.stringify(s.proxy) ? same : own).push(...['listen', 'upstream', 'mode'].map((k) => line('proxy.' + k, s.proxy[k])));
+    return { own: own.join('\n'), same: same.join('\n') };
+  }
+
+  function requests(g, now) {
+    const h = history.get(g.name), end = Math.floor(now / BUCKET);
+    const v = Array.from({ length: BARS }, (_, i) => h.buckets.get(end - BARS + 1 + i) || 0);
+    const peak = Math.max(...v);
+    const text = h.sum + (h.sum === 1 ? ' request' : ' requests') + ' since ' + fmtTime(h.since) + (peak ? ', peak ' + peak + ' per 10 s' : '');
+    return '<div class="sub">' + text + '</div>' + (peak
+      ? '<svg class="bars" viewBox="0 0 ' + BARS * 4 + ' 36" preserveAspectRatio="none" aria-hidden="true">' +
+        v.map((n, i) => n ? '<rect x="' + i * 4 + '" y="' + (36 - n / peak * 34) + '" width="3" height="' + n / peak * 34 + '"/>' : '').join('') + '</svg>' +
+        '<div class="sub axis"><span>5 min ago</span><span>now</span></div>' : '');
+  }
+
+  function details(g, now, id) {
+    const l = labels(g);
+    const members = g.members.map((m) => '<tr role="row"><td role="cell" data-p="n:' + esc(m.name) + '">' + esc(m.name) + '<div class="sub mono">' + esc(m.id) + '</div></td>' +
+      [m.running ? 'running' : 'stopped', m.health === 'none' ? '—' : m.health === 'unhealthy' ? '<span class="bad">unhealthy</span>' : esc(m.health)].map((v) => '<td role="cell" data-p="u">' + v + '</td>').join('') +
+      (m.usage ? [fmtCpu(m.usage.cpu_millicores), fmtMem(m.usage.memory_bytes), fmtNet(m.usage.net_bytes_per_sec)] : ['—', '—', '—']).map((v) => '<td role="cell" class="num" data-p="u">' + v + '</td>').join('') + '</tr>').join('');
+    const evs = status.events.filter((e) => e.group === g.name).slice(-6).reverse()
+      .map((e) => '<li' + (/failed|warning/.test(e.kind) ? ' class="bad"' : '') + '><time>' + fmtTime(e.ts_ms) + '</time><span class="k">' + esc(e.kind) + '</span>' + esc(e.message) + '</li>').join('');
+    return '<tr class="details" role="row" id="d-' + id + '"><td role="cell" colspan="7">' +
+      '<section><h3>Containers</h3>' + (members
+        ? '<table class="inner" role="table"><thead role="rowgroup"><tr role="row"><th role="columnheader">Name</th><th role="columnheader">State</th><th role="columnheader">Health</th><th role="columnheader" class="num">CPU</th><th role="columnheader" class="num">Memory</th><th role="columnheader" class="num">Network</th></tr></thead><tbody role="rowgroup">' + members + '</tbody></table>'
+        : '<div class="sub">No containers in this group.</div>') + '</section>' +
+      '<div class="cols"><div>' +
+        '<section data-p="d:r"><h3>Requests while this page is open</h3>' + requests(g, now) + '</section>' +
+        '<section data-p="d:e" style="margin-top:18px"><h3>Latest events</h3>' + (evs ? '<ul>' + evs + '</ul>' : '<div class="sub">No events for this group.</div>') + '</section>' +
+        '<section data-p="d:t" style="margin-top:18px"><h3>Since sds started</h3><div class="sub">' + g.requests_total + ' requests' + (g.inflight ? ' (' + g.inflight + ' open)' : '') + ' · ' + g.wakes_total + ' wakes · ' + g.sleeps_total + ' sleeps</div></section>' +
+        '<section data-p="d:u" style="margin-top:18px"><h3>Forward-auth URL</h3><div class="mono">' + esc(location.origin) + '/_sds/check/' + esc(g.name) + '</div></section>' +
+      '</div>' +
+      '<section><div class="head"><h3>Effective settings</h3><span data-p="d:c"><button type="button" id="c-' + id + '" data-copy data-g="' + esc(g.name) + '">' + (copied && copied.group === g.name ? copied.text : 'Copy labels') + '</button></span></div>' +
+        '<pre data-p="d:s">' + esc(l.own) + '</pre>' +
+        '<div data-p="d:d">' + (l.same ? '<div class="sub">Defaults of this daemon, not copied:</div><pre class="same">' + esc(l.same) + '</pre>' : '') + '</div>' +
+        '<div class="sub">Read-only. ' + (g.source === 'config' ? 'Set in sds.toml under the same names, without the sds. prefix.' : 'Set as container labels.') + '</div></section>' +
+      '</div></td></tr>';
+  }
+
   function render() {
     if (!status) return;
     const now = status.now_ms + (Date.now() - status._received);
     $('#docker').textContent = 'docker: ' + status.docker;
     $('#version').textContent = 'sds ' + status.version;
-    $('#warnings').innerHTML = status.warnings.map((w) => '<p class="warn">⚠ ' + esc(w) + '</p>').join('');
-    const tb = $('#groups');
-    if (!status.groups.length) { tb.innerHTML = '<tr><td colspan="7" class="empty">No groups discovered. Add <code>sds.enable=true</code> labels or a <code>[groups.*]</code> entry.</td></tr>'; return; }
-    tb.innerHTML = status.groups.map((g) => {
-      const left = sleepsIn(g, now);
-      const members = g.members.map((m) => '<li class="' + (m.running ? 'up' : '') + (m.health === 'unhealthy' ? ' unhealthy' : '') + '" title="' + esc(m.id) + '">' + esc(m.name) + (m.health !== 'none' ? ' <span class="sub">' + esc(m.health) + '</span>' : '') + '</li>').join('');
-      const warn = g.warnings.map((w) => '<div class="sub warn">⚠ ' + esc(w) + '</div>').join('');
-      const err = g.last_error ? '<div class="sub bad">' + esc(g.last_error) + '</div>' : '';
-      const row = '<tr class="group" data-g="' + esc(g.name) + '">' +
-        '<td><div class="name">' + esc(g.name) + '</div><div class="sub">' + esc(g.source) + ' · idle ' + esc(g.settings.idle_timeout) + ' · ' + esc(g.settings.wake) + '</div>' + warn + err + '</td>' +
-        '<td><span class="badge ' + esc(g.state) + '">' + esc(g.state) + '</span>' + (g.held ? '<span class="badge held" title="traffic does not wake this group until it is released">held</span>' : '') + '<div class="sub">since ' + fmtTime(g.state_since_ms) + '</div></td>' +
-        '<td><ul class="members">' + members + '</ul></td>' +
-        '<td class="num">' + g.requests_total + (g.inflight ? '<div class="sub">' + g.inflight + ' open</div>' : '') + '</td>' +
-        '<td>' + fmtAge(g.last_activity_ms, now) + '</td>' +
-        '<td>' + (left == null ? '—' : fmtDur(left)) + '</td>' +
-        '<td class="actions"><button data-act="wake" data-g="' + esc(g.name) + '" ' + (g.held || g.state === 'running' || g.state === 'starting' ? 'disabled' : '') + '>Wake</button> ' +
-        '<button data-act="sleep" data-g="' + esc(g.name) + '" ' + (g.state !== 'running' ? 'disabled' : '') + '>Sleep</button> ' +
-        '<button data-act="' + (g.held ? 'release' : 'hold') + '" data-g="' + esc(g.name) + '">' + (g.held ? 'Release' : 'Hold') + '</button></td></tr>';
-      if (!open.has(g.name)) return row;
-      const s = g.settings;
-      const details = '<tr class="details"><td colspan="7"><dl>' +
-        '<dt>health</dt><dd class="mono">' + esc(s.health) + '</dd>' +
-        '<dt>start / stop timeout</dt><dd>' + esc(s.start_timeout) + ' / ' + esc(s.stop_timeout) + '</dd>' +
-        '<dt>hold timeout / max waiters</dt><dd>' + esc(s.hold_timeout) + ' / ' + s.max_waiters + '</dd>' +
-        (s.proxy ? '<dt>native proxy</dt><dd class="mono">' + esc(s.proxy.mode) + ' ' + esc(s.proxy.listen) + ' → ' + esc(s.proxy.upstream) + '</dd>' : '') +
-        '<dt>wakes / sleeps</dt><dd>' + g.wakes_total + ' / ' + g.sleeps_total + '</dd>' +
-        '<dt>forward-auth URL</dt><dd class="mono">' + esc(location.origin) + '/_sds/check/' + esc(g.name) + '</dd>' +
-        '</dl></td></tr>';
-      return row + details;
-    }).join('');
+    patch($('#warnings'), '<div data-p="w">' + status.warnings.map((w) => '<p class="sub"><span class="mark">⚠</span> ' + esc(w) + '</p>').join('') + '</div>');
+    renderMetrics();
+    const q = $('#q').value.trim().toLowerCase(), f = $('#f').value;
+    const list = status.groups.filter((g) => matches[f](g) && [g.name].concat(g.members.map((m) => m.name)).some((n) => n.toLowerCase().includes(q)));
+    for (const o of $('#f').options) {
+      const text = o.value + ' (' + status.groups.filter(matches[o.value]).length + ')';
+      if (o.textContent !== text) o.textContent = text;
+    }
+    const shown = list.length === status.groups.length ? '' : list.length + ' of ' + status.groups.length + ' shown';
+    if ($('#shown').textContent !== shown) $('#shown').textContent = shown;
+    patch($('#groups'), list.length ? list.map((g) => row(g, now)).join('')
+      : '<tr class="none" role="row"><td role="cell" colspan="7" class="empty" data-p="none">' + (status.groups.length
+        ? 'No group matches this filter. <button type="button" id="clear">Clear filter</button>'
+        : 'No groups discovered. Add <code>sds.enable=true</code> labels or a <code>[groups.*]</code> entry.') + '</td></tr>');
   }
 
-  function addEvent(ev, prepend) {
-    const log = $('#log');
-    if (log.firstElementChild && log.firstElementChild.classList.contains('empty')) log.innerHTML = '';
-    const div = document.createElement('div');
-    div.className = 'ev ' + ev.kind;
-    div.innerHTML = '<time>' + fmtTime(ev.ts_ms) + '</time><span class="g">' + esc(ev.group) + '</span><span class="k">' + esc(ev.kind) + '</span>' + esc(ev.message);
-    if (prepend) log.prepend(div); else log.prepend(div);
-    while (log.children.length > 300) log.lastElementChild.remove();
+  function renderLog() {
+    patch($('#log'), '<div data-p="log">' + (status.events.length ? status.events.slice().reverse().map((ev) => '<div class="ev ' + esc(ev.kind) + '"><time>' + fmtTime(ev.ts_ms) + '</time><span class="g">' + esc(ev.group) + '</span><span class="k">' + esc(ev.kind) + '</span>' + esc(ev.message) + '</div>').join('')
+      : '<div class="empty">No events yet.</div>') + '</div>');
   }
+
+  // ----- interaction -----------------------------------------------------------------------
+
+  async function copy(btn) {
+    const pre = btn.closest('section').querySelector('pre');
+    let ok = true;
+    // The clipboard API needs https or localhost; elsewhere copy the selection, and leave the
+    // text selected if even that is refused.
+    try { await navigator.clipboard.writeText(pre.textContent); } catch (e) {
+      getSelection().selectAllChildren(pre);
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    }
+    const mine = copied = { group: btn.dataset.g, text: ok ? 'Copied' : 'Selected, copy with the keyboard' };
+    render();
+    setTimeout(() => { if (copied === mine) { copied = null; render(); } }, ok ? 1500 : 5000);
+  }
+
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (b && b.dataset.act) { act(b.dataset.act, b.dataset.g); return; }
+    if (b && 'copy' in b.dataset) { copy(b); return; }
+    if (b && b.id === 'clear') { $('#q').value = ''; $('#f').value = 'all'; render(); $('#q').focus(); return; }
+    const tr = e.target.closest('tr.group');
+    // Selecting text in a row ends with a click too.
+    if (tr && (b || getSelection().isCollapsed)) { const g = tr.dataset.g; open.has(g) ? open.delete(g) : open.add(g); render(); }
+  });
+  $('#q').addEventListener('input', render);
+  $('#f').addEventListener('change', render);
+  setInterval(render, 1000);
+
+  // ----- connection ------------------------------------------------------------------------
+
+  let token = null;
+  try { token = sessionStorage.getItem('sds.token'); } catch (e) {}
+  function headers() { return token ? { 'X-SDS-Token': token } : {}; }
 
   async function act(action, group) {
-    const r = await fetch('/api/v1/groups/' + encodeURIComponent(group) + '/' + action, { method: 'POST', headers: headers() });
-    if (r.status === 401) askToken();
+    try {
+      const r = await fetch('/api/v1/groups/' + encodeURIComponent(group) + '/' + action, { method: 'POST', headers: headers() });
+      if (r.status === 401) askToken();
+    } catch (e) { setConn(false); }
   }
 
   function askToken() {
@@ -195,46 +432,44 @@
     if (t) { token = t; try { sessionStorage.setItem('sds.token', t); } catch (e) {} connect(); }
   }
 
-  document.addEventListener('click', (e) => {
-    const b = e.target.closest('button[data-act]');
-    if (b) { e.stopPropagation(); act(b.dataset.act, b.dataset.g); return; }
-    const tr = e.target.closest('tr.group');
-    if (tr) { const g = tr.dataset.g; open.has(g) ? open.delete(g) : open.add(g); render(); }
-  });
-
-  let es = null;
+  let es = null, run = 0;
   function connect() {
+    const id = ++run;
     if (es) es.close();
-    // EventSource cannot send headers; pass the token as a query parameter is not supported
-    // either, so with a token configured we poll instead of streaming.
-    if (token) { poll(); return; }
+    // EventSource cannot send headers and the token is not accepted as a query parameter,
+    // so with a token the page polls instead of streaming.
+    if (token) { poll(id); return; }
     es = new EventSource('/api/v1/events');
-    es.addEventListener('status', (m) => { status = JSON.parse(m.data); status._received = Date.now(); seedEvents(); render(); setConn(true); });
-    es.addEventListener('event', (m) => addEvent(JSON.parse(m.data)));
-    es.onerror = () => setConn(false);
+    es.addEventListener('status', (m) => { ingest(JSON.parse(m.data)); setConn(true); });
+    es.onerror = () => {
+      setConn(false);
+      // Closed for good, unlike a lost connection: most likely a 401, which only fetch can see.
+      if (es.readyState === EventSource.CLOSED && id === run) poll(id);
+    };
   }
-  let seeded = false;
-  function seedEvents() {
-    if (seeded || !status) return; seeded = true;
-    $('#log').innerHTML = '';
-    status.events.forEach((ev) => addEvent(ev));
-  }
-  async function poll() {
+  // `id` ends the loop of an earlier connect().
+  async function poll(id) {
     try {
       const r = await fetch('/api/v1/status', { headers: headers() });
-      if (r.status === 401) { setConn(false); askToken(); return; }
-      status = await r.json(); status._received = Date.now();
-      const seen = new Set([...document.querySelectorAll('#log .ev')].map((d) => d.dataset.id));
-      $('#log').innerHTML = '';
-      status.events.forEach((ev) => addEvent(ev));
-      render(); setConn(true);
+      if (id !== run) return;
+      if (r.status === 401) {
+        setConn(false, 'token required');
+        if (!status) $('#groups .empty').textContent = 'This sds instance requires a token. Reload the page to enter it.';
+        askToken();
+        return;
+      }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const next = await r.json();
+      if (id !== run) return;
+      ingest(next); setConn(true);
     } catch (e) { setConn(false); }
-    setTimeout(poll, 2000);
+    setTimeout(() => { if (id === run) poll(id); }, 2000);
   }
-  function setConn(ok) {
-    $('#conn').innerHTML = '<span class="dot ' + (ok ? 'live' : '') + '"></span>' + (ok ? 'live' : 'disconnected');
+  let live = false;
+  function setConn(ok, text) {
+    live = ok;
+    $('#conn').innerHTML = '<span class="dot ' + (ok ? 'live' : '') + '"></span>' + (text || (ok ? 'live' : 'disconnected'));
   }
-  setInterval(render, 1000);
   connect();
 })();
 </script>
