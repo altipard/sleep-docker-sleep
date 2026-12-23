@@ -545,6 +545,9 @@ impl Dashboard {
         let header = Row::new(["group", "state", "up", "last request", "sleeps in"])
             .style(Style::default().fg(Color::DarkGray))
             .height(1);
+        // A busy reason may use what the other columns (45), gaps (4), marker (2) and
+        // borders (2) leave over.
+        let sleep_width = area.width.saturating_sub(53).max(15);
         let rows: Vec<Row> = groups
             .iter()
             .map(|g| {
@@ -565,7 +568,7 @@ impl Dashboard {
                         g.last_activity_ms
                             .map_or_else(|| "—".to_owned(), |t| format!("{} ago", fmt_compact(now.saturating_sub(t)))),
                     ),
-                    Cell::from(sleeps_in_cell(g, now)),
+                    Cell::from(sleeps_in_cell(g, now, sleep_width.into())),
                 ])
             })
             .collect();
@@ -574,7 +577,7 @@ impl Dashboard {
             Constraint::Length(15),
             Constraint::Length(5),
             Constraint::Length(13),
-            Constraint::Length(15),
+            Constraint::Length(if groups.iter().any(|g| g.busy.is_some()) { sleep_width.min(30) } else { 15 }),
         ];
         let table = Table::new(rows, widths)
             .header(header)
@@ -597,8 +600,9 @@ impl Dashboard {
     }
 }
 
-/// Mini countdown bar plus the time left, for the table.
-fn sleeps_in_cell(g: &GroupSnapshot, now: u64) -> Line<'static> {
+/// Mini countdown bar plus the time left, for the table; or what keeps the group busy, cut to
+/// `width` (the panel shows all of it).
+fn sleeps_in_cell(g: &GroupSnapshot, now: u64, width: usize) -> Line<'static> {
     const BAR: usize = 6;
     match countdown(g, now) {
         Countdown::Running { remaining_ms, ratio, .. } => {
@@ -610,6 +614,13 @@ fn sleeps_in_cell(g: &GroupSnapshot, now: u64) -> Line<'static> {
             ])
         }
         Countdown::Held => Line::styled("held", Style::default().fg(Color::DarkGray)),
+        Countdown::Busy => {
+            let mut text = format!("busy: {}", g.busy.as_deref().unwrap_or_default());
+            if text.chars().count() > width {
+                text = text.chars().take(width.saturating_sub(1)).chain(['…']).collect();
+            }
+            Line::styled(text, Style::default().fg(Color::Cyan))
+        }
         Countdown::Inactive => Line::raw("—"),
     }
 }
@@ -1062,11 +1073,26 @@ mod tests {
         let text = render(&mut dashboard, 100, 24, &groups).join("\n");
         assert!(text.contains("█") && text.contains("1m 40s"), "{text}");
         assert!(text.contains("held"));
-        let line = sleeps_in_cell(&groups[1], epoch_ms());
+        let line = sleeps_in_cell(&groups[1], epoch_ms(), 15);
         assert_eq!(line.spans[0].content, "held");
         let mut zero = groups[0].clone();
         zero.settings.idle_timeout = Duration::ZERO;
-        assert!(sleeps_in_cell(&zero, epoch_ms()).spans[0].content.is_empty());
+        assert!(sleeps_in_cell(&zero, epoch_ms(), 15).spans[0].content.is_empty());
+    }
+
+    #[test]
+    fn busy_group_shows_the_reason_instead_of_a_countdown() {
+        let mut groups = busy_groups();
+        groups[0].busy = Some("web: 34% CPU".into());
+        let source = FakeSource { groups: groups.clone(), logs: vec![], problem: None };
+        let mut dashboard = Dashboard::new(Box::new(source));
+        let count = |screen: &[String]| screen.join("\n").matches("busy: web: 34% CPU").count();
+        // Once in the table, once in the panel.
+        assert_eq!(count(&render(&mut dashboard, 80, 24, &groups)), 2);
+        // Next to the panel the table has no room to spare: cut there, whole in the panel.
+        let wide = render(&mut dashboard, 140, 40, &groups);
+        assert_eq!(count(&wide), 1);
+        assert!(wide.iter().any(|l| l.contains("busy: web: 34%…")), "{}", wide.join("\n"));
     }
 
     #[test]

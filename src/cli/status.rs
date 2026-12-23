@@ -104,7 +104,8 @@ pub fn render_table(groups: &[GroupSnapshot], now: u64) -> Table {
             .map(|m| format!("{}{}", if m.running { "●" } else { "○" }, m.name))
             .collect::<Vec<_>>()
             .join("\n");
-        let mut notes: Vec<String> = g.warnings.clone();
+        let mut notes: Vec<String> = g.busy.iter().map(|reason| format!("busy: {reason}")).collect();
+        notes.extend(g.warnings.iter().cloned());
         if let Some(e) = &g.last_error {
             notes.push(e.clone());
         }
@@ -255,6 +256,18 @@ mod tests {
         assert!(output.contains("configuration warning"));
         assert!(output.contains("last failure"));
         assert!(output.contains("15m"));
+    }
+
+    #[test]
+    fn busy_group_shows_the_reason_and_no_remaining_time() {
+        let mut busy = crate::test_support::snapshot("shop", StateKind::Running);
+        busy.settings.idle_timeout = std::time::Duration::from_secs(2 * 3600);
+        busy.last_activity_ms = Some(1_000);
+        assert!(render_table(&[busy.clone()], 61_000).to_string().contains("1h 59m"));
+        busy.busy = Some("web: 34% CPU".into());
+        let output = render_table(&[busy], 61_000).to_string();
+        assert!(output.contains("busy: web: 34% CPU"), "{output}");
+        assert!(!output.contains("1h 59m"), "{output}");
     }
 
     #[tokio::test]

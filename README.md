@@ -239,8 +239,9 @@ browser ──▶ reverse proxy ──(forward-auth: /_sds/check/shop)──▶ 
    waiting page.
 4. Without a request for `sds.idle_timeout`, `sds` stops the group.
 
-Only requests that pass through your reverse proxy or the native proxy count as activity. What `sds` does not do is listed
-in [Limitations](docs/handbook/limitations.md).
+Only requests that pass through your reverse proxy or the native proxy count as activity;
+with `sds.busy_check=true`, CPU and network load of the containers keeps the group awake too.
+What `sds` does not do is listed in [Limitations](docs/handbook/limitations.md).
 
 ## Try it with the demo stack
 

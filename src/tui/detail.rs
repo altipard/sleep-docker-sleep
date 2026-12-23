@@ -140,6 +140,10 @@ fn countdown_line(g: &GroupSnapshot, now_ms: u64, width: usize) -> Line<'static>
             ])
         }
         Countdown::Held => Line::from(vec![head, Span::styled("on hold, requests do not wake it", dim())]),
+        Countdown::Busy => {
+            let reason = g.busy.as_deref().unwrap_or_default();
+            Line::from(vec![head, Span::styled(format!("busy: {reason}"), Style::default().fg(Color::Cyan))])
+        }
         Countdown::Inactive => {
             let text = match g.state {
                 StateKind::Stopped => "asleep, the next request wakes it",
@@ -335,6 +339,8 @@ mod tests {
         running.inflight = 2;
         running.last_activity_ms = Some(now - 200_000);
         assert!(line(&running).contains("2 open connection(s)"));
+        running.busy = Some("web: 34% CPU".into());
+        assert!(line(&running).contains("busy: web: 34% CPU"));
         running.held = true;
         assert!(line(&running).contains("on hold"));
         assert!(line(&test_support::snapshot("g", StateKind::Stopped)).contains("asleep"));
