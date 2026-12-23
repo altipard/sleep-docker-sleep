@@ -141,6 +141,24 @@ async fn event_stream_emits_an_initial_status_document() {
     assert!(text.contains("\"groups\""), "unexpected SSE payload: {text}");
 }
 
+#[tokio::test]
+async fn status_reports_the_configured_defaults() {
+    let mut state = state(true);
+    let mut config = Config::default();
+    config.defaults.idle_timeout = Duration::from_secs(42 * 60);
+    Arc::get_mut(&mut state).unwrap().config = Arc::new(config);
+    let response = request(router(state), Method::GET, "/api/v1/status", None).await;
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let mut status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status["defaults"]["idle_timeout"], "42m");
+    assert_eq!(status["groups"][0]["settings"]["idle_timeout"], "15m");
+
+    // An older daemon does not send them; the CLI must not report its own instead.
+    status.as_object_mut().unwrap().remove("defaults");
+    let parsed: super::api::StatusResponse = serde_json::from_value(status).unwrap();
+    assert_eq!(parsed.defaults, None);
+}
+
 /// Every field the API sends is described in openapi.json and every described field is sent.
 #[test]
 fn openapi_schemas_match_the_serialized_types() {
@@ -171,6 +189,19 @@ fn openapi_schemas_match_the_serialized_types() {
     });
     let (full, minimal) = (to_value(full).unwrap(), to_value(minimal).unwrap());
 
+    let status = to_value(super::api::StatusResponse {
+        version: "test".into(),
+        now_ms: 1,
+        uptime_ms: 1,
+        docker: "mock://docker".into(),
+        last_discovery_ms: 1,
+        warnings: Vec::new(),
+        defaults: Some(GroupSettings::default()),
+        groups: Vec::new(),
+        events: Vec::new(),
+    })
+    .unwrap();
+    check("Status", &schemas["Status"], &status, &status);
     check("Group", &schemas["Group"], &full, &minimal);
     check("Member", &schemas["Member"], &full["members"][0], &minimal["members"][0]);
     check("Settings", &schemas["Settings"], &full["settings"], &minimal["settings"]);

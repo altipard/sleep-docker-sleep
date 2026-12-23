@@ -37,6 +37,19 @@ internet connection is needed and no third-party script runs in the admin origin
   "docker": "unix:///var/run/docker.sock",
   "last_discovery_ms": 1792694652487,
   "warnings": [],
+  "defaults": {
+    "idle_timeout": "30m",
+    "busy_check": false,
+    "busy_cpu": 5,
+    "busy_net": 50,
+    "start_timeout": "1m 30s",
+    "stop_timeout": "20s",
+    "start_grace": "5s",
+    "health": "docker",
+    "wake": "hold",
+    "hold_timeout": "1m",
+    "max_waiters": 200
+  },
   "groups": [
     {
       "name": "shop",
@@ -96,6 +109,11 @@ all of them are measured. `last_usage` keeps the last sum while the group sleeps
 `null` after a restart of `sds`. `busy` and `last_busy_ms` are only set with
 [`busy_check`](configuration.md#busy-check).
 
+`defaults` holds the default settings of this daemon: the
+[`[defaults]`](configuration.md#defaults-and-group-settings) of `sds.toml`, with the built-in values for
+everything not set there. `settings` of a group are the effective values; where they differ
+from `defaults`, the group's labels or its `[groups.<name>]` entry set them.
+
 `state`: `stopped`, `starting`, `running`, `stopping`, `failed`. `held` is `true` while
 the group is on hold (see [Operations](operations.md#keeping-a-group-down)).
 A member's `health`: `none`, `starting`, `healthy`, `unhealthy`.
@@ -108,6 +126,9 @@ An event's `kind`: `discovered`, `removed`, `waking`, `running`, `start_failed`,
 ```bash
 # all sleeping groups
 curl -s http://127.0.0.1:9900/api/v1/status | jq -r '.groups[] | select(.state=="stopped") | .name'
+
+# groups with their own idle timeout
+curl -s http://127.0.0.1:9900/api/v1/status | jq -r '.defaults.idle_timeout as $d | .groups[] | select(.settings.idle_timeout != $d) | .name'
 
 # wake a group and wait (an operator wake: it also retries right after a failed start)
 curl -s -X POST 'http://127.0.0.1:9900/api/v1/groups/shop/wake?wait=true' | jq .result

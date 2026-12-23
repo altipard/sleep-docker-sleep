@@ -194,7 +194,7 @@
     "schemas": {
       "Status": {
         "type": "object",
-        "required": ["version", "now_ms", "uptime_ms", "docker", "last_discovery_ms", "warnings", "groups", "events"],
+        "required": ["version", "now_ms", "uptime_ms", "docker", "last_discovery_ms", "warnings", "defaults", "groups", "events"],
         "properties": {
           "version": { "type": "string" },
           "now_ms": { "type": "integer", "description": "Unix ms" },
@@ -202,6 +202,7 @@
           "docker": { "type": "string", "description": "Docker endpoint" },
           "last_discovery_ms": { "type": "integer", "description": "Unix ms" },
           "warnings": { "type": "array", "items": { "type": "string" } },
+          "defaults": { "description": "Configured default settings (`[defaults]` in sds.toml); a group deviates from them by its `[groups.*]` entry or its labels", "$ref": "#/components/schemas/Settings" },
           "groups": { "type": "array", "items": { "$ref": "#/components/schemas/Group" } },
           "events": { "type": "array", "items": { "$ref": "#/components/schemas/Event" } }
         }
