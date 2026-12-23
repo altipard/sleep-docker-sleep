@@ -208,7 +208,7 @@
       },
       "Group": {
         "type": "object",
-        "required": ["name", "state", "held", "state_since_ms", "inflight", "requests_total", "wakes_total", "sleeps_total", "members", "usage", "last_usage", "busy", "last_busy_ms", "warnings", "source", "settings"],
+        "required": ["name", "state", "held", "state_since_ms", "last_activity_ms", "inflight", "requests_total", "wakes_total", "sleeps_total", "members", "usage", "last_usage", "busy", "last_busy_ms", "last_error", "warnings", "source", "settings"],
         "properties": {
           "name": { "type": "string" },
           "state": { "type": "string", "enum": ["stopped", "starting", "running", "stopping", "failed"] },
@@ -254,6 +254,7 @@
       "Settings": {
         "type": "object",
         "description": "Effective group settings; durations in humantime format (`15m`, `1m 30s`)",
+        "required": ["idle_timeout", "busy_check", "busy_cpu", "busy_net", "start_timeout", "stop_timeout", "start_grace", "health", "wake", "hold_timeout", "max_waiters"],
         "properties": {
           "idle_timeout": { "type": "string" },
           "busy_check": { "type": "boolean", "description": "CPU and network load keep the group awake" },
@@ -268,6 +269,8 @@
           "max_waiters": { "type": "integer" },
           "proxy": {
             "type": "object",
+            "description": "Only present when the group has a native proxy",
+            "required": ["listen", "upstream", "mode"],
             "properties": {
               "listen": { "type": "string" },
               "upstream": { "type": "string" },
