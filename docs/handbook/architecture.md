@@ -60,7 +60,9 @@ src/
   state change drops it together with the counters it builds on, and a counter that went
   backwards gives no rate, so a restarted container never shows made-up values.
 - Stop only when `inflight == 0` and `idle_timeout` has elapsed; a wake during `stopping`
-  is remembered and executed right afterwards, unless a later `sleep` or `hold` replaces it.
+  is remembered and executed right afterwards, unless a later `hold` or `sleep`
+  replaces it. While requests wait for that wake, a `sleep` is ignored with a warning; a
+  `hold` always wins and answers them.
 - After a failed start, traffic-driven wakes are ignored by the actor for 10 s
   (`FAILED_RETRY_INTERVAL`, measured on a monotonic clock) and requests are answered
   immediately; then the next one triggers a new attempt. `sds wake` and the dashboard
@@ -73,7 +75,7 @@ src/
   discard it as a whole. The actor then inspects again.
 - `failed` is left only by a new start attempt, which probes health. Containers that run
   but never became healthy do not make the group `running`; they are stopped once
-  `idle_timeout` has elapsed, and `sds sleep` stops them right away.
+  `idle_timeout` has elapsed; `sds sleep` stops them right away, and so does a hold.
 - A failed `docker stop` is retried with a backoff of one `idle_timeout`, and the error
   stays visible in `last_error` until a stop succeeds.
 
