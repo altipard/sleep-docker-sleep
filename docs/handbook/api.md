@@ -37,6 +37,19 @@ internet connection is needed and no third-party script runs in the admin origin
   "docker": "unix:///var/run/docker.sock",
   "last_discovery_ms": 1792694652487,
   "warnings": [],
+  "defaults": {
+    "idle_timeout": "30m",
+    "busy_check": false,
+    "busy_cpu": 5,
+    "busy_net": 50,
+    "start_timeout": "1m 30s",
+    "stop_timeout": "20s",
+    "start_grace": "5s",
+    "health": "docker",
+    "wake": "hold",
+    "hold_timeout": "1m",
+    "max_waiters": 200
+  },
   "groups": [
     {
       "name": "shop",
@@ -83,7 +96,9 @@ internet connection is needed and no third-party script runs in the admin origin
 Times are Unix milliseconds. The remaining time until sleep is
 `max(last_activity_ms, last_busy_ms) + idle_timeout - now_ms` (only while
 `state = running`; without `last_activity_ms`, `state_since_ms` takes its place). While
-`busy` is set there is none: the time starts when the load is over.
+`busy` is set there is none: the time starts when the load is over. With `busy_check` a
+result of zero or less means the group waits for a measurement without load, not that it
+is about to stop.
 
 `usage` is the average over the last 15 seconds: `cpu_millicores` (1000 = one core),
 `memory_bytes` (without the inactive page cache) and `net_bytes_per_sec` (received plus
@@ -93,6 +108,11 @@ seconds after a start. The group's `usage` is the sum of its containers and `nul
 all of them are measured. `last_usage` keeps the last sum while the group sleeps and is
 `null` after a restart of `sds`. `busy` and `last_busy_ms` are only set with
 [`busy_check`](configuration.md#busy-check).
+
+`defaults` holds the default settings of this daemon: the
+[`[defaults]`](configuration.md#defaults-and-group-settings) of `sds.toml`, with the built-in values for
+everything not set there. `settings` of a group are the effective values; where they differ
+from `defaults`, the group's labels or its `[groups.<name>]` entry set them.
 
 `state`: `stopped`, `starting`, `running`, `stopping`, `failed`. `held` is `true` while
 the group is on hold (see [Operations](operations.md#keeping-a-group-down)).
@@ -106,6 +126,9 @@ An event's `kind`: `discovered`, `removed`, `waking`, `running`, `start_failed`,
 ```bash
 # all sleeping groups
 curl -s http://127.0.0.1:9900/api/v1/status | jq -r '.groups[] | select(.state=="stopped") | .name'
+
+# groups with their own idle timeout
+curl -s http://127.0.0.1:9900/api/v1/status | jq -r '.defaults.idle_timeout as $d | .groups[] | select(.settings.idle_timeout != $d) | .name'
 
 # wake a group and wait (an operator wake: it also retries right after a failed start)
 curl -s -X POST 'http://127.0.0.1:9900/api/v1/groups/shop/wake?wait=true' | jq .result

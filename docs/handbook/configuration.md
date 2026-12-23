@@ -131,7 +131,8 @@ Docker API. The values are always in the [API](api.md#get-apiv1status). With
   after the last request. With an `idle_timeout` below 30 seconds the group therefore sleeps
   only about 15 to 30 seconds after the last request.
 - While a group is busy, `sds status` (`notes`) and `sds top` show the reason, e.g.
-  `busy: web: 34% CPU`, and there is no remaining time.
+  `busy: web: 34% CPU`, and there is no remaining time. There is none either once it is over
+  and only the measurement is outstanding.
 - If Docker does not deliver the values, the group stays awake and shows a warning until a
   measurement works again.
 - `sds sleep` and `sds hold` stop the group at once, busy or not.

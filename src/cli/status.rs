@@ -285,6 +285,7 @@ mod tests {
                     docker: "mock".into(),
                     last_discovery_ms: 1,
                     warnings: vec!["test warning".into()],
+                    defaults: None,
                     groups: vec![crate::test_support::snapshot("shop", StateKind::Running)],
                     events: vec![crate::controller::SdsEvent::new(
                         "shop",

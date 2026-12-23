@@ -51,9 +51,28 @@ deterministic, which makes it suitable for screenshots and terminal recordings.
 ## Web overview
 
 At `http://<admin.bind>/` (default `http://127.0.0.1:9900/`) there is a page with the same
-information, live via server-sent events: groups, countdown until sleep, warnings, event
-log, buttons for wake, sleep and hold/release. Clicking a row shows the effective settings and the
-forward-auth URL. The header links to the API documentation at `/docs`.
+information, live via server-sent events:
+
+- The summary shows how many groups are asleep, what the running ones use and roughly how
+  much memory sleep has freed: the last measurement before each group went to sleep, so an
+  estimate. Groups not measured since `sds` started count as unknown.
+- Every group has its state (`awake`, `awake: busy (web: 34% CPU)`,
+  `awake: 2 requests open`, `asleep`, `held`, `starting`, `stopping`, `failed` with the
+  error), CPU and memory, the last request, the time until it sleeps and buttons for wake,
+  sleep and hold/release. `after load check` instead of a time means that the idle time is
+  over and [`busy_check`](configuration.md#busy-check) waits for a measurement without load.
+- The filter finds groups by group or container name; the state `attention` selects groups
+  with an error, a warning or an unhealthy container.
+- Clicking a row shows the containers with their usage, the requests since the page was
+  opened, the latest events, the counters, the forward-auth URL and the effective settings.
+- **Copy labels** copies the settings as Compose labels: `sds.enable`, `sds.group` and only
+  the values that differ from the [defaults](configuration.md#defaults-and-group-settings)
+  of this daemon. The others are listed in grey. A daemon that does not report its defaults
+  gets all values copied. Without HTTPS or `localhost` a browser may refuse the clipboard;
+  the labels are then selected for copying with the keyboard.
+
+The page changes no settings. The same data is in `sds status --json` and the
+[API](api.md#get-apiv1status). The header links to the API documentation at `/docs`.
 
 If a token is set, the page asks for it once per browser tab and stores it only in
 `sessionStorage`. Swagger UI is served locally without third-party scripts. Only expose

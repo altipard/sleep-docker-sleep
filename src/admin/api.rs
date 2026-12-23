@@ -10,6 +10,7 @@ use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
 
 use super::SharedState;
+use crate::config::GroupSettings;
 use crate::controller::{GroupSnapshot, SdsEvent, WakeOutcome, epoch_ms};
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -20,6 +21,9 @@ pub struct StatusResponse {
     pub docker: String,
     pub last_discovery_ms: u64,
     pub warnings: Vec<String>,
+    /// The configured `[defaults]` every group starts from; `None` from an older daemon.
+    #[serde(default)]
+    pub defaults: Option<GroupSettings>,
     pub groups: Vec<GroupSnapshot>,
     pub events: Vec<SdsEvent>,
 }
@@ -32,6 +36,7 @@ pub fn build_status(state: &SharedState) -> StatusResponse {
         docker: state.registry.docker_endpoint.clone(),
         last_discovery_ms: state.registry.last_discovery_ms(),
         warnings: state.registry.discovery_warnings(),
+        defaults: Some(state.config.defaults.clone()),
         groups: state.registry.snapshots(),
         events: state.registry.bus().recent(),
     }

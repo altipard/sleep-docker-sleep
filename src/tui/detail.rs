@@ -146,11 +146,14 @@ fn countdown_line(g: &GroupSnapshot, now_ms: u64, width: usize) -> Line<'static>
         }
         Countdown::Inactive => {
             let text = match g.state {
+                StateKind::Running if g.inflight > 0 => {
+                    return Line::from(vec![head, Span::raw(format!("idle, but {} open connection(s)", g.inflight))]);
+                }
                 StateKind::Stopped => "asleep, the next request wakes it",
                 StateKind::Starting => "waking up",
                 StateKind::Stopping => "going to sleep",
                 StateKind::Failed => "start failed, the next request retries",
-                StateKind::Running => "",
+                StateKind::Running => "idle, waiting for a measurement without load",
             };
             Line::from(vec![head, Span::styled(text, dim())])
         }
@@ -339,6 +342,10 @@ mod tests {
         running.inflight = 2;
         running.last_activity_ms = Some(now - 200_000);
         assert!(line(&running).contains("2 open connection(s)"));
+        running.settings.busy_check = true;
+        assert!(line(&running).contains("2 open connection(s)"));
+        running.inflight = 0;
+        assert!(line(&running).contains("waiting for a measurement"));
         running.busy = Some("web: 34% CPU".into());
         assert!(line(&running).contains("busy: web: 34% CPU"));
         running.held = true;

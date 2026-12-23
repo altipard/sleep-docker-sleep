@@ -81,6 +81,15 @@ mod tests {
         assert!(DOCS.contains("href=\"/swagger-ui.css\""));
     }
 
+    /// The overview lists the settings by name to render them as labels.
+    #[test]
+    fn overview_knows_every_group_setting() {
+        let settings = serde_json::to_value(crate::config::GroupSettings::default()).unwrap();
+        for key in settings.as_object().unwrap().keys() {
+            assert!(INDEX.contains(&format!("'{key}'")), "`{key}` is missing in index.html");
+        }
+    }
+
     #[test]
     fn admin_token_is_not_persisted_across_browser_sessions() {
         for html in [INDEX, DOCS] {

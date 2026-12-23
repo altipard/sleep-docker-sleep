@@ -22,7 +22,8 @@ First step, always: `sds check` (configuration and discovery) and `sds status --
 | Traefik returns 500 | `sds` unreachable (no fail-open) | `systemctl status sds`; check the `host.docker.internal` address plus `extra_hosts` |
 | 503 "Busy" | more than `max_waiters` requests waiting at once | raise the value or use `wake = page` |
 | requests hang exactly `hold_timeout` and end in 503 | start time exceeds `hold_timeout` | `wake = page` for this group or raise `hold_timeout` (and the proxy timeout) |
-| web overview "disconnected" | token set, SSE not possible without a token | reload the page, enter the token; the page then polls every 2 s |
+| web overview "token required" | `admin.token` is set and the prompt was cancelled or the token is wrong | reload the page, enter the token; the page then polls every 2 s |
+| web overview "disconnected" | the daemon is not reachable | the page reconnects on its own; check that `sds` runs |
 | `proxy not started: bind … address in use` | port for the native proxy is taken | the container still publishes the port itself; move it to `127.0.0.1:<other port>` |
 | container starts by itself after a host reboot | `restart: always` | intended; `sds` detects `running` and puts it to sleep again after `idle_timeout` |
 

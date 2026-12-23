@@ -41,6 +41,11 @@ Resource usage is only in `sds status --json`, measured every 15 s for every run
 | `groups[].busy` | Why the group stays awake, e.g. `web: 34% CPU`; only with `sds.busy_check=true`. |
 | `groups[].last_busy_ms` | Unix ms of the last measured load; only with `sds.busy_check=true`. |
 
+`defaults` in `sds status --json` holds the default settings of the running daemon
+(`[defaults]` in `sds.toml` plus built-in values), `groups[].settings` the effective ones. A
+value that differs between the two was set by a label or a `[groups.<name>]` entry; only
+such values belong in labels. `null` means that the daemon is too old to report them.
+
 Group states: `stopped`, `starting`, `running`, `stopping`, `failed`. A held group shows
 `(held)` after its state in the table.
 
