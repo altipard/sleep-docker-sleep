@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::Source;
 use crate::config::GroupSettings;
-use crate::controller::{EventKind, GroupSnapshot, MemberSnapshot, SdsEvent, StateKind};
+use crate::controller::{EventKind, GroupSnapshot, MemberSnapshot, SdsEvent, StateKind, Usage};
 use crate::docker::{GroupSource, HealthState};
 
 /// Virtual time zero: 2026-01-01T00:00:00Z.
@@ -163,6 +163,22 @@ fn mix(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^ (x >> 31)
+}
+
+/// Made-up usage of one container; changes every 15 s like the real measurement.
+fn usage(seed: u64, t: u64) -> Usage {
+    let r = mix(seed ^ (t / 15_000).rotate_left(20));
+    Usage {
+        cpu_millicores: 2 + r % 120,
+        // The memory of a container stays about the same.
+        memory_bytes: (40 + mix(seed) % 300) * 1024 * 1024 + r % (4 * 1024 * 1024),
+        net_bytes_per_sec: Some((r >> 32) % (40 * 1024)),
+    }
+}
+
+/// Usage of all containers of `g` at `t`.
+fn group_usage(g: &Group, t: u64) -> Option<Usage> {
+    (0u64..).zip(g.script.members).map(|(i, _)| usage(g.index << 8 | i, t)).reduce(Usage::plus)
 }
 
 struct Group {
@@ -402,7 +418,8 @@ impl Sim {
                     (true, true, _) => HealthState::Healthy,
                 };
                 let id = format!("{:012x}", mix(g.index << 8 | i) & 0xffff_ffff_ffff);
-                MemberSnapshot { name: (*name).into(), id, running, health }
+                let usage = (g.state == StateKind::Running).then(|| usage(g.index << 8 | i, self.t));
+                MemberSnapshot { name: (*name).into(), id, running, health, usage }
             })
             .collect()
     }
@@ -423,6 +440,13 @@ impl Sim {
                 wakes_total: g.wakes,
                 sleeps_total: g.sleeps,
                 members: self.members(g),
+                usage: (g.state == StateKind::Running).then(|| group_usage(g, self.t)).flatten(),
+                last_usage: match g.state {
+                    StateKind::Running => group_usage(g, self.t),
+                    _ => group_usage(g, g.since),
+                },
+                busy: None,
+                last_busy_ms: None,
                 last_error: g.last_error.clone(),
                 warnings: g.script.warning.map(str::to_owned).into_iter().collect(),
                 source: GroupSource::Labels,

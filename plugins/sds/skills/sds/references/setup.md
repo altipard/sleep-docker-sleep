@@ -49,7 +49,8 @@ container (`docker compose up -d`, or `docker rm` and `docker run`); that is the
 decision, not yours (ground rule 4). sds picks up the new container without a restart.
 
 All labels: `sds.enable`, `sds.keep_awake`, `sds.group`, `sds.idle_timeout`,
-`sds.start_timeout`, `sds.stop_timeout`, `sds.start_grace`, `sds.health`, `sds.wake`,
+`sds.busy_check`, `sds.busy_cpu`, `sds.busy_net`, `sds.start_timeout`,
+`sds.stop_timeout`, `sds.start_grace`, `sds.health`, `sds.wake`,
 `sds.hold_timeout`, `sds.max_waiters`, `sds.proxy.listen`, `sds.proxy.upstream`,
 `sds.proxy.mode`. An unknown `sds.*` label or an invalid value (`sds.idle_timeout=0s`)
 makes sds ignore the container; `sds check` names it. A container with `sds.*` labels but
@@ -59,6 +60,12 @@ Members start in alphabetical order; Compose `depends_on` is not read.
 Health check (`sds.health`): `docker` (default, the image's HEALTHCHECK), `http://…` or
 `tcp://host:port` as seen from the sds process (on the host: the published port), or
 `grace` with a generous `sds.start_grace`.
+
+Long downloads and background jobs: behind forward-auth sds sees only the start of a
+request. `sds.busy_check=true` keeps the group awake while a container uses at least
+`sds.busy_cpu` (percent of one core, default 5) or `sds.busy_net` (KiB/s, default 50). A
+permanent background job then keeps it awake forever, and containers with host networking
+have no network values, so only their CPU counts.
 
 Containers that cannot carry labels (third-party images, containers started by hand) go
 into `sds.toml`; `containers` holds names as shown by `docker ps`:

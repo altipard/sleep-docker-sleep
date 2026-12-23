@@ -786,6 +786,7 @@ mod tests {
             id: "ba9876543210".into(),
             running: false,
             health: crate::docker::HealthState::None,
+            usage: None,
         });
         let mut db = test_support::snapshot("db", StateKind::Stopped);
         db.held = true;

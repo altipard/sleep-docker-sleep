@@ -50,6 +50,9 @@ json = false                 # true: JSON lines for journald / log shippers
 
 [defaults]                   # applies to every group, overridable by labels
 idle_timeout = "15m"         # stop after this much time without a request
+busy_check = false           # true: CPU and network load also keep a group awake
+busy_cpu = 5                 # busy from this much CPU per container, percent of one core
+busy_net = 50                # busy from this much traffic per container, KiB/s received plus sent
 start_timeout = "90s"        # a wake-up counts as failed if not healthy by then
 stop_timeout = "20s"         # grace period for docker stop before SIGKILL
 start_grace = "5s"           # wait time for health = grace or without a HEALTHCHECK
@@ -99,7 +102,10 @@ value. With `json = true` the output suits Loki, Elastic or journald parsers.
 
 | Field | Meaning and notes |
 |---|---|
-| `idle_timeout` | Time since the last request after which the group is stopped. With the native proxy, open connections count as activity; with forward-auth only the requests themselves (plan long downloads with some margin). |
+| `idle_timeout` | Time since the last request after which the group is stopped. With the native proxy, open connections count as activity; with forward-auth only the requests themselves (plan long downloads with some margin or use `busy_check`). |
+| `busy_check` | Also count CPU and network load as activity, see [Busy check](#busy-check). Default `false`. |
+| `busy_cpu` | With `busy_check`: a container that uses at least this much CPU is busy, in percent of one core (`150` = one and a half cores). |
+| `busy_net` | With `busy_check`: a container that receives and sends at least this much together is busy, in KiB/s. |
 | `start_timeout` | Upper bound for start plus health check. After that the group is `failed`; requests during the next 10 s are answered immediately, the first one after that triggers a new attempt (`sds wake` does so at once). |
 | `stop_timeout` | Passed to `docker stop`. Databases often need more than the Compose default of 10 s. |
 | `start_grace` | Wait time when no other health check applies. |
@@ -108,9 +114,28 @@ value. With `json = true` the output suits Loki, Elastic or journald parsers.
 | `hold_timeout` | After this time a held request receives a 503 with the waiting page. Must be smaller than the reverse proxy's timeouts (the snippets set those accordingly). |
 | `max_waiters` | Protection against load spikes while waking: more simultaneously waiting requests are answered with 503 immediately. |
 
-`idle_timeout`, `start_timeout`, `hold_timeout` and `max_waiters` must be greater than
-zero; `sds` refuses the file (or ignores the labelled container with a warning) otherwise.
+`idle_timeout`, `start_timeout`, `hold_timeout`, `max_waiters`, `busy_cpu` and `busy_net`
+must be greater than zero; `sds` refuses the file (or ignores the labelled container with a warning) otherwise.
 `stop_timeout = "0s"` (immediate kill) and `start_grace = "0s"` are allowed.
+
+### Busy check
+
+`sds` measures CPU, memory and network of every running group every 15 seconds through the
+Docker API. The values are always in the [API](api.md#get-apiv1status). With
+`busy_check = true` they also decide about sleeping:
+
+- The group is busy as soon as one of its containers reaches `busy_cpu` or `busy_net`,
+  averaged over the 15 seconds between two measurements.
+- `idle_timeout` counts from the last request or the last measured load, whichever is later.
+- `sds` only stops the group after a current measurement without load. With an
+  `idle_timeout` of a few seconds the group therefore sleeps up to about 30 seconds later.
+- If Docker does not deliver the values, the group stays awake and shows a warning until a
+  measurement works again.
+- `sds sleep` and `sds hold` stop the group at once, busy or not.
+
+Choose thresholds above what the application does at rest: look at `usage` in
+`sds status --json` while nobody uses it. Health checks and periodic jobs count as load too.
+See also [Limitations](limitations.md#busy-check-cannot-tell-useful-load-from-background-noise).
 
 ### `[groups.<name>]`
 

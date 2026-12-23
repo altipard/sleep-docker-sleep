@@ -208,7 +208,7 @@
       },
       "Group": {
         "type": "object",
-        "required": ["name", "state", "held", "state_since_ms", "inflight", "requests_total", "wakes_total", "sleeps_total", "members", "warnings", "source", "settings"],
+        "required": ["name", "state", "held", "state_since_ms", "inflight", "requests_total", "wakes_total", "sleeps_total", "members", "usage", "last_usage", "busy", "last_busy_ms", "warnings", "source", "settings"],
         "properties": {
           "name": { "type": "string" },
           "state": { "type": "string", "enum": ["stopped", "starting", "running", "stopping", "failed"] },
@@ -220,6 +220,10 @@
           "wakes_total": { "type": "integer" },
           "sleeps_total": { "type": "integer" },
           "members": { "type": "array", "items": { "$ref": "#/components/schemas/Member" } },
+          "usage": { "description": "Sum over all containers; null unless the group is running and measured", "anyOf": [{ "$ref": "#/components/schemas/Usage" }, { "type": "null" }] },
+          "last_usage": { "description": "Last measurement of the running group, kept while it sleeps; null after a restart of sds", "anyOf": [{ "$ref": "#/components/schemas/Usage" }, { "type": "null" }] },
+          "busy": { "type": ["string", "null"], "description": "Why the group counts as busy, e.g. `web: 34% CPU`; only with `busy_check`" },
+          "last_busy_ms": { "type": ["integer", "null"], "description": "Unix ms of the last measured load; only with `busy_check`" },
           "last_error": { "type": ["string", "null"] },
           "warnings": { "type": "array", "items": { "type": "string" } },
           "source": { "type": "string", "enum": ["labels", "config"] },
@@ -228,12 +232,23 @@
       },
       "Member": {
         "type": "object",
-        "required": ["name", "id", "running", "health"],
+        "required": ["name", "id", "running", "health", "usage"],
         "properties": {
           "name": { "type": "string" },
           "id": { "type": "string", "description": "First 12 characters of the container id" },
           "running": { "type": "boolean" },
-          "health": { "type": "string", "enum": ["none", "starting", "healthy", "unhealthy"] }
+          "health": { "type": "string", "enum": ["none", "starting", "healthy", "unhealthy"] },
+          "usage": { "description": "null while the container is not running or not measured yet", "anyOf": [{ "$ref": "#/components/schemas/Usage" }, { "type": "null" }] }
+        }
+      },
+      "Usage": {
+        "type": "object",
+        "description": "Average over the last measuring interval (15 s)",
+        "required": ["cpu_millicores", "memory_bytes", "net_bytes_per_sec"],
+        "properties": {
+          "cpu_millicores": { "type": "integer", "description": "1000 = one core" },
+          "memory_bytes": { "type": "integer", "description": "Without the inactive page cache" },
+          "net_bytes_per_sec": { "type": ["integer", "null"], "description": "Received plus sent; null when not measurable, e.g. with host networking" }
         }
       },
       "Settings": {
@@ -241,6 +256,9 @@
         "description": "Effective group settings; durations in humantime format (`15m`, `1m 30s`)",
         "properties": {
           "idle_timeout": { "type": "string" },
+          "busy_check": { "type": "boolean", "description": "CPU and network load keep the group awake" },
+          "busy_cpu": { "type": "integer", "minimum": 1, "description": "Percent of one core" },
+          "busy_net": { "type": "integer", "minimum": 1, "description": "KiB/s, received plus sent" },
           "start_timeout": { "type": "string" },
           "stop_timeout": { "type": "string" },
           "start_grace": { "type": "string" },

@@ -8,7 +8,8 @@ use futures_util::stream::{self, BoxStream, StreamExt};
 use crate::config::GroupSettings;
 use crate::controller::{EventBus, GroupSnapshot, MemberSnapshot, Registry, StateKind};
 use crate::docker::{
-    Backend, BackendError, ContainerEvent, ContainerInfo, Discovery, GroupSource, GroupSpec, HealthState, MemberSpec,
+    Backend, BackendError, ContainerEvent, ContainerInfo, ContainerStats, Discovery, GroupSource, GroupSpec,
+    HealthState, MemberSpec,
 };
 
 /// Small deterministic Docker double shared by HTTP, registry, health and proxy tests.
@@ -72,6 +73,10 @@ impl Backend for TestBackend {
         self.containers.lock().unwrap().get(id).cloned().ok_or_else(|| BackendError::NotFound(id.into()))
     }
 
+    async fn stats(&self, _id: &str) -> Result<ContainerStats, BackendError> {
+        Ok(ContainerStats { cpu_ns: 1, memory_bytes: 1024, net_bytes: Some(0) })
+    }
+
     async fn start(&self, id: &str) -> Result<(), BackendError> {
         self.start_calls.lock().unwrap().push(id.into());
         let mut containers = self.containers.lock().unwrap();
@@ -127,7 +132,12 @@ pub(crate) fn snapshot(name: &str, state: StateKind) -> GroupSnapshot {
             id: "0123456789ab".into(),
             running: state == StateKind::Running,
             health: HealthState::None,
+            usage: None,
         }],
+        usage: None,
+        last_usage: None,
+        busy: None,
+        last_busy_ms: None,
         last_error: None,
         warnings: Vec::new(),
         source: GroupSource::Labels,

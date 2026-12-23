@@ -35,8 +35,8 @@ src/
   a `watch` channel (latest value wins, nothing is ever dropped), vanished ones are
   cancelled. On shutdown the registry waits for running `docker stop`s.
 - **Actor** owns the state machine (`stopped → starting → running → stopping`, `failed`).
-  Long operations (`docker start` + health probing, `docker stop`) run in their own tasks
-  so the actor keeps reacting to commands and events. The state is published as a
+  Long operations (`docker start` + health probing, `docker stop`, reading Docker stats)
+  run in their own tasks so the actor keeps reacting to commands and events. The state is published as a
   `GroupSnapshot` over a `watch` channel.
 - **GroupHandle** is the interface for request paths: `touch()` (two atomics),
   `ensure_ready()` (waits on the `watch` channel), `request_wake()` (sets a flag and pokes
@@ -52,6 +52,11 @@ src/
 - Held requests are bounded by `max_waiters`; beyond that an immediate 503.
 - No buffering of whole bodies in the native proxy; `copy_bidirectional` and hyper streams
   with backpressure over TCP.
+- With `busy_check`, an automatic stop needs a measurement without load that is at most one
+  interval (15 s) old and newer than the last request; a failed measurement postpones it.
+- A measurement (`controller/usage.rs`) runs in its own task, one per group at a time. A
+  state change drops it together with the counters it builds on, and a counter that went
+  backwards gives no rate, so a restarted container never shows made-up values.
 - Stop only when `inflight == 0` and `idle_timeout` has elapsed; a wake during `stopping`
   is remembered and executed right afterwards.
 - After a failed start, traffic-driven wakes are ignored by the actor for 10 s

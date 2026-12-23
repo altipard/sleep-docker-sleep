@@ -18,7 +18,8 @@ the handbook. Handbook: https://altipard.github.io/sleep-docker-sleep/
    its `idle_timeout` (default 15 min) unless requests pass through the reverse proxy.
    Traffic to published ports directly is invisible to sds. For long test runs say so; do
    not loop `sds wake`. Options for the user: test through the proxy, a longer
-   `sds.idle_timeout`, or the native proxy, which counts connections.
+   `sds.idle_timeout`, `sds.busy_check=true`, which counts CPU and network load, or the
+   native proxy, which counts connections.
 3. **A wake timeout is not a failure.** `sds wake --wait` gives up after the group's
    `hold_timeout` (default 60 s) with `error: 504 Gateway Timeout: timeout`, while the
    start may take up to `start_timeout` (default 90 s). Check `sds status` until the group

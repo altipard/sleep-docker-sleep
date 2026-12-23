@@ -15,6 +15,7 @@ mod signals;
 mod snapshot;
 mod supervisor;
 mod time;
+mod usage;
 
 #[cfg(test)]
 mod registry_tests;
@@ -26,6 +27,7 @@ pub use registry::Registry;
 pub use snapshot::{GroupSnapshot, MemberSnapshot, StateKind};
 pub use supervisor::Supervisor;
 pub use time::{epoch_ms, mono_ms};
+pub use usage::Usage;
 
 /// Minimum pause between two start attempts after a failed wake-up. Traffic-driven wakes
 /// inside this window are ignored by the actor; operator wakes are not.

@@ -5,6 +5,6 @@ mod backend;
 mod discovery;
 mod engine;
 
-pub use backend::{Backend, BackendError, ContainerEvent, ContainerInfo, EventAction, HealthState};
+pub use backend::{Backend, BackendError, ContainerEvent, ContainerInfo, ContainerStats, EventAction, HealthState};
 pub use discovery::{Discovery, GroupSource, GroupSpec, MemberSpec, discover};
 pub use engine::DockerEngine;

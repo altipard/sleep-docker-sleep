@@ -261,6 +261,9 @@ json = false
 
 [defaults]
 idle_timeout = "15m"
+busy_check = false     # true: CPU and network load also keep a group awake
+busy_cpu = 5           # busy from this much CPU per container, percent of one core
+busy_net = 50          # busy from this much traffic per container, KiB/s received plus sent
 start_timeout = "90s"
 stop_timeout = "20s"
 start_grace = "5s"
@@ -305,6 +308,8 @@ mod tests {
             containers = ["shop-app-1"]
             idle_timeout = "1h"
             health = "tcp://127.0.0.1:5432"
+            busy_check = true
+            busy_cpu = 25
             [groups.shop.proxy]
             listen = "127.0.0.1:8080"
             upstream = "127.0.0.1:18080"
@@ -315,6 +320,7 @@ mod tests {
         let s = cfg.groups["shop"].settings(&cfg.defaults);
         assert_eq!(s.idle_timeout, Duration::from_secs(3600));
         assert_eq!(s.health, super::super::HealthSpec::Tcp("127.0.0.1:5432".into()));
+        assert_eq!((s.busy_check, s.busy_cpu, s.busy_net), (true, 25, 50));
         assert_eq!(s.proxy.unwrap().mode, super::super::ProxyMode::Http);
     }
 

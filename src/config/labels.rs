@@ -6,6 +6,9 @@
 //! | `sds.group`          | group name (default: compose project)   |
 //! | `sds.keep_awake`     | `true`: never stopped by `sds`          |
 //! | `sds.idle_timeout`   | duration, e.g. `15m`                    |
+//! | `sds.busy_check`     | `true`: CPU and network load keep awake |
+//! | `sds.busy_cpu`       | integer, percent of one core            |
+//! | `sds.busy_net`       | integer, KiB/s received plus sent       |
 //! | `sds.start_timeout`  | duration                                |
 //! | `sds.stop_timeout`   | duration                                |
 //! | `sds.start_grace`    | duration                                |
@@ -94,6 +97,13 @@ fn parse_with<T: std::str::FromStr<Err = String>>(
     labels.get(key).map(|v| v.parse::<T>().map_err(|e| invalid(key, e))).transpose()
 }
 
+fn parse_number<T: std::str::FromStr<Err = std::num::ParseIntError>>(
+    labels: &HashMap<String, String>,
+    key: &str,
+) -> Result<Option<T>, LabelError> {
+    labels.get(key).map(|v| v.trim().parse::<T>().map_err(|e| invalid(key, e.to_string()))).transpose()
+}
+
 /// Parse all `sds.*` labels of one container. Unknown `sds.*` keys are reported as errors so
 /// typos do not silently disable a feature.
 pub fn parse_labels(labels: &HashMap<String, String>) -> Result<ParsedLabels, LabelError> {
@@ -102,6 +112,9 @@ pub fn parse_labels(labels: &HashMap<String, String>) -> Result<ParsedLabels, La
         "sds.keep_awake",
         "sds.group",
         "sds.idle_timeout",
+        "sds.busy_check",
+        "sds.busy_cpu",
+        "sds.busy_net",
         "sds.start_timeout",
         "sds.stop_timeout",
         "sds.start_grace",
@@ -132,11 +145,6 @@ pub fn parse_labels(labels: &HashMap<String, String>) -> Result<ParsedLabels, La
         _ => return Err(LabelError::IncompleteProxy),
     };
 
-    let max_waiters = labels
-        .get("sds.max_waiters")
-        .map(|v| v.trim().parse::<usize>().map_err(|e| invalid("sds.max_waiters", e.to_string())))
-        .transpose()?;
-
     let group = labels.get("sds.group").map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     if let Some(g) = &group {
         super::file::validate_group_name(g).map_err(|e| invalid("sds.group", e))?;
@@ -144,13 +152,16 @@ pub fn parse_labels(labels: &HashMap<String, String>) -> Result<ParsedLabels, La
 
     let overrides = SettingsOverlay {
         idle_timeout: parse_duration(labels, "sds.idle_timeout")?,
+        busy_check: parse_bool(labels, "sds.busy_check")?,
+        busy_cpu: parse_number(labels, "sds.busy_cpu")?,
+        busy_net: parse_number(labels, "sds.busy_net")?,
         start_timeout: parse_duration(labels, "sds.start_timeout")?,
         stop_timeout: parse_duration(labels, "sds.stop_timeout")?,
         start_grace: parse_duration(labels, "sds.start_grace")?,
         health: parse_with::<HealthSpec>(labels, "sds.health")?,
         wake: parse_with::<WakeMode>(labels, "sds.wake")?,
         hold_timeout: parse_duration(labels, "sds.hold_timeout")?,
-        max_waiters,
+        max_waiters: parse_number(labels, "sds.max_waiters")?,
         proxy,
     };
     // Values that break at runtime (zero timeouts, max_waiters = 0) are label errors, so the
@@ -228,6 +239,21 @@ mod tests {
         let err = parse_labels(&labels(&[("sds.group", "a/b")])).unwrap_err();
         assert!(err.to_string().contains("sds.group"), "{err}");
         assert!(parse_labels(&labels(&[("sds.group", "has space")])).is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_busy_labels() {
+        let parsed =
+            parse_labels(&labels(&[("sds.busy_check", "true"), ("sds.busy_cpu", " 20 "), ("sds.busy_net", "500")]))
+                .unwrap();
+        let settings = parsed.overrides.applied_to(&GroupSettings::default());
+        assert_eq!((settings.busy_check, settings.busy_cpu, settings.busy_net), (true, 20, 500));
+        for (label, value) in
+            [("sds.busy_cpu", "0"), ("sds.busy_net", "0"), ("sds.busy_cpu", "5%"), ("sds.busy_net", "-1")]
+        {
+            let err = parse_labels(&labels(&[(label, value)])).unwrap_err();
+            assert!(err.to_string().contains(label), "{err}");
+        }
     }
 
     #[test]

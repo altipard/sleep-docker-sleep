@@ -245,6 +245,12 @@ mod tests {
         let mut skew = running(Duration::from_secs(10), 0, now);
         skew.last_activity_ms = Some(now + 60_000);
         assert!(matches!(countdown(&skew, now), Countdown::Running { ratio, .. } if ratio == 1.0));
+        // Load after the last request restarts the countdown, load before it does not.
+        let mut busy = running(Duration::from_secs(100), 90_000, now);
+        busy.last_busy_ms = Some(now - 30_000);
+        assert!(matches!(countdown(&busy, now), Countdown::Running { remaining_ms: 70_000, .. }));
+        busy.last_busy_ms = Some(now - 95_000);
+        assert!(matches!(countdown(&busy, now), Countdown::Running { remaining_ms: 10_000, .. }));
         // A zero timeout must not divide by zero.
         let zero = running(Duration::ZERO, 0, now);
         assert!(matches!(countdown(&zero, now), Countdown::Running { timeout_ms: 0, ratio, .. } if ratio == 0.0));

@@ -6,12 +6,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bollard::Docker;
 use bollard::models::{
-    ContainerInspectResponse, ContainerSummary, EventMessage, EventMessageTypeEnum, HealthStatusEnum,
+    ContainerInspectResponse, ContainerStatsResponse, ContainerSummary, EventMessage, EventMessageTypeEnum,
+    HealthStatusEnum,
 };
-use bollard::query_parameters::{EventsOptionsBuilder, ListContainersOptionsBuilder, StopContainerOptionsBuilder};
+use bollard::query_parameters::{
+    EventsOptionsBuilder, ListContainersOptionsBuilder, StatsOptionsBuilder, StopContainerOptionsBuilder,
+};
 use futures_util::stream::{BoxStream, StreamExt};
 
-use super::backend::{Backend, BackendError, ContainerEvent, ContainerInfo, EventAction, HealthState};
+use super::backend::{Backend, BackendError, ContainerEvent, ContainerInfo, ContainerStats, EventAction, HealthState};
 
 #[derive(Clone)]
 pub struct DockerEngine {
@@ -98,6 +101,20 @@ fn from_inspect(c: ContainerInspectResponse) -> ContainerInfo {
     }
 }
 
+/// `None` without CPU time: Docker answers with empty counters for a container that has just
+/// stopped, and those must not pass as "idle".
+fn from_stats(s: ContainerStatsResponse) -> Option<ContainerStats> {
+    let cpu_ns = s.cpu_stats?.cpu_usage?.total_usage.filter(|&ns| ns > 0)?;
+    let memory = s.memory_stats.unwrap_or_default();
+    let detail = memory.stats.unwrap_or_default();
+    // Same as `docker stats`: cgroup v1 reports `total_inactive_file`, v2 only `inactive_file`.
+    let inactive = detail.get("total_inactive_file").or_else(|| detail.get("inactive_file")).copied().unwrap_or(0);
+    let net_bytes = s.networks.filter(|n| !n.is_empty()).map(|interfaces| {
+        interfaces.values().map(|i| i.rx_bytes.unwrap_or(0).saturating_add(i.tx_bytes.unwrap_or(0))).sum()
+    });
+    Some(ContainerStats { cpu_ns, memory_bytes: memory.usage.unwrap_or(0).saturating_sub(inactive), net_bytes })
+}
+
 fn from_event(msg: EventMessage) -> Option<ContainerEvent> {
     if msg.typ != Some(EventMessageTypeEnum::CONTAINER) {
         return None;
@@ -151,6 +168,13 @@ impl Backend for DockerEngine {
     async fn inspect(&self, id: &str) -> Result<ContainerInfo, BackendError> {
         let c = self.docker.inspect_container(id, None).await.map_err(|e| map_err(id, e))?;
         Ok(from_inspect(c))
+    }
+
+    async fn stats(&self, id: &str) -> Result<ContainerStats, BackendError> {
+        let opts = StatsOptionsBuilder::new().stream(false).one_shot(true).build();
+        let mut stream = std::pin::pin!(self.docker.stats(id, Some(opts)));
+        let stats = stream.next().await.transpose().map_err(|e| map_err(id, e))?;
+        stats.and_then(from_stats).ok_or_else(|| BackendError::Other("no resource counters reported".into()))
     }
 
     async fn start(&self, id: &str) -> Result<(), BackendError> {
@@ -213,6 +237,42 @@ mod tests {
         let ev = from_event(msg).unwrap();
         assert_eq!(ev.action, EventAction::Health(HealthState::Healthy));
         assert_eq!(ev.name.as_deref(), Some("web"));
+    }
+
+    /// Parsed from JSON so the field names are those of the Docker API.
+    fn stats(json: serde_json::Value) -> Option<ContainerStats> {
+        from_stats(serde_json::from_value(json).unwrap())
+    }
+
+    #[test]
+    fn maps_stats_of_cgroup_v1_and_v2() {
+        let v2 = stats(serde_json::json!({
+            "cpu_stats": { "cpu_usage": { "total_usage": 5_000 } },
+            "memory_stats": { "usage": 1_000, "stats": { "file": 500, "inactive_file": 300 } },
+            "networks": {
+                "eth0": { "rx_bytes": 10, "tx_bytes": 20 },
+                "eth1": { "rx_bytes": 1, "tx_bytes": 2 },
+            },
+        }));
+        assert_eq!(v2, Some(ContainerStats { cpu_ns: 5_000, memory_bytes: 700, net_bytes: Some(33) }));
+        // v1 has both keys; `inactive_file` leaves out child cgroups.
+        let v1 = stats(serde_json::json!({
+            "cpu_stats": { "cpu_usage": { "total_usage": 5_000, "percpu_usage": [2_000, 3_000] } },
+            "memory_stats": { "usage": 1_000, "stats": { "inactive_file": 1, "total_inactive_file": 400 } },
+            "networks": { "eth0": { "rx_bytes": 0, "tx_bytes": 0 } },
+        }));
+        assert_eq!(v1, Some(ContainerStats { cpu_ns: 5_000, memory_bytes: 600, net_bytes: Some(0) }));
+    }
+
+    #[test]
+    fn missing_network_is_unknown_and_missing_cpu_is_no_reading() {
+        let cpu = serde_json::json!({ "cpu_usage": { "total_usage": 7 } });
+        let host = Some(ContainerStats { cpu_ns: 7, memory_bytes: 0, net_bytes: None });
+        assert_eq!(stats(serde_json::json!({ "cpu_stats": cpu, "networks": {} })), host);
+        assert_eq!(stats(serde_json::json!({ "cpu_stats": cpu })), host);
+        // What Docker answers for a stopped container.
+        assert_eq!(stats(serde_json::json!({ "cpu_stats": { "cpu_usage": { "total_usage": 0 } } })), None);
+        assert_eq!(stats(serde_json::json!({})), None);
     }
 
     #[test]

@@ -15,7 +15,23 @@ is ready in under a second and reads the current state from Docker.
 The proxy tells `sds` about the start of a request, not its end. A download that takes
 longer than `idle_timeout` can be interrupted. In practice, `idle_timeout` values of
 10 minutes and more are uncritical; where it matters, the native proxy helps, which counts
-open connections.
+open connections, or [`busy_check`](configuration.md#busy-check), which keeps a group awake
+while its containers use CPU or network.
+
+## Busy check cannot tell useful load from background noise
+
+With `busy_check = true` any load above the thresholds counts. A background job that never
+pauses (an indexer, a queue poller, a chatty cluster protocol) keeps the group awake
+forever; raise `busy_cpu`/`busy_net` or leave the check off. The opposite happens as well: a
+download slower than `busy_net` that needs little CPU does not count as load.
+
+Containers with host networking (`network_mode: host`) or without a network have no network
+values in Docker; for them only the CPU counts. Containers that share a network
+(`network_mode: service:…`) report the same traffic each, so the sum of the group counts it
+more than once.
+
+Only running groups are measured. Containers left over from a failed or partial start are
+stopped after `idle_timeout` whatever they do.
 
 ## No config reload
 
