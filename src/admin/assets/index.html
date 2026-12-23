@@ -179,7 +179,8 @@
     const s = Math.max(0, Math.round(ms / 1000));
     if (s < 60) return s + 's';
     if (s < 3600) return Math.floor(s / 60) + 'm ' + (s % 60) + 's';
-    return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
+    if (s < 86400) return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
+    return Math.floor(s / 86400) + 'd ' + Math.floor((s % 86400) / 3600) + 'h';
   }
   function fmtAge(ms, now) { return ms ? fmtDur(now - ms) + ' ago' : '—'; }
   function fmtTime(ms) { return new Date(ms).toLocaleTimeString(); }
@@ -189,12 +190,12 @@
     return mib >= 1024 ? (mib / 1024).toFixed(1) + ' GiB' : (mib > 0 && mib < 10 ? mib.toFixed(1) : Math.round(mib)) + ' MiB';
   }
   function fmtNet(b) { return b == null ? 'not measurable' : Math.round(b / 1024) + ' KiB/s'; }
+  // The units humantime prints, with its lengths: a month is 30.44 days, a year 365.25 days.
+  const UNIT_MS = { year: 31557600e3, month: 2630016e3, day: 864e5, h: 36e5, m: 6e4, s: 1e3, ms: 1, us: 1e-3, ns: 1e-6 };
   function durMs(h) {
-    // humantime strings like "15m", "1h 30m", "90s"
+    // humantime strings like "15m", "1h 30m", "2months 1day"
     let total = 0;
-    for (const m of String(h).matchAll(/(\d+)\s*(ms|s|m|h|d)/g)) {
-      const n = +m[1]; total += { ms: n, s: n * 1e3, m: n * 6e4, h: n * 36e5, d: n * 864e5 }[m[2]];
-    }
+    for (const m of String(h).matchAll(/(\d+)(year|month|day|ms|us|ns|h|m|s)/g)) total += m[1] * UNIT_MS[m[2]];
     return total;
   }
 
@@ -350,7 +351,7 @@
         '<section><h3>Requests while this page is open</h3>' + requests(g, now) + '</section>' +
         '<section data-p="d:e" style="margin-top:18px"><h3>Latest events</h3>' + (evs ? '<ul>' + evs + '</ul>' : '<div class="sub">No events for this group.</div>') + '</section>' +
         '<section data-p="d:t" style="margin-top:18px"><h3>Since sds started</h3><div class="sub">' + g.requests_total + ' requests' + (g.inflight ? ' (' + g.inflight + ' open)' : '') + ' · ' + g.wakes_total + ' wakes · ' + g.sleeps_total + ' sleeps</div></section>' +
-        '<section data-p="d:u" style="margin-top:18px"><h3>Forward-auth URL</h3><div class="mono">' + esc(location.origin) + '/_sds/check/' + esc(g.name) + '</div></section>' +
+        '<section data-p="d:u" style="margin-top:18px"><h3>Forward-auth URL</h3><div class="mono">' + esc(location.origin) + '/_sds/check/' + esc(encodeURIComponent(g.name)) + '</div></section>' +
       '</div>' +
       '<section><div class="head"><h3>Effective settings</h3><span data-p="d:c"><button type="button" id="c-' + id + '" data-copy data-g="' + esc(g.name) + '">' + (copied && copied.group === g.name ? copied.text : 'Copy labels') + '</button></span></div>' +
         '<pre data-p="d:s">' + esc(l.own) + '</pre>' +
@@ -429,7 +430,13 @@
   // ----- connection ------------------------------------------------------------------------
 
   let token = null;
-  try { token = sessionStorage.getItem('sds.token'); } catch (e) {}
+  // fetch throws on characters above U+00FF, and sds reads only printable ASCII from a header.
+  let unsendable = false;
+  const sendable = (t) => /^[\x20-\x7e]+$/.test(t);
+  try {
+    token = sessionStorage.getItem('sds.token');
+    if (token && !sendable(token)) { token = null; unsendable = true; sessionStorage.removeItem('sds.token'); }
+  } catch (e) {}
   function headers() { return token ? { 'X-SDS-Token': token } : {}; }
 
   async function act(action, group) {
@@ -440,7 +447,13 @@
   }
 
   function askToken() {
-    const t = prompt('This sds instance requires a token (admin.token in sds.toml):');
+    let t;
+    // Cancelling returns null and ends the loop.
+    do {
+      t = prompt((unsendable ? 'This token cannot be sent: it contains characters outside printable ASCII.\n' : '') +
+        'This sds instance requires a token (admin.token in sds.toml):');
+      unsendable = !!t && !sendable(t);
+    } while (unsendable);
     if (t) { token = t; try { sessionStorage.setItem('sds.token', t); } catch (e) {} connect(); }
   }
 
