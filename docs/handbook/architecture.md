@@ -60,7 +60,7 @@ src/
   state change drops it together with the counters it builds on, and a counter that went
   backwards gives no rate, so a restarted container never shows made-up values.
 - Stop only when `inflight == 0` and `idle_timeout` has elapsed; a wake during `stopping`
-  is remembered and executed right afterwards.
+  is remembered and executed right afterwards, unless a later `sleep` or `hold` replaces it.
 - After a failed start, traffic-driven wakes are ignored by the actor for 10 s
   (`FAILED_RETRY_INTERVAL`, measured on a monotonic clock) and requests are answered
   immediately; then the next one triggers a new attempt. `sds wake` and the dashboard
