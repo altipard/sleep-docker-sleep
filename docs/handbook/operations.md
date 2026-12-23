@@ -5,7 +5,7 @@
 | Command | Purpose |
 |---|---|
 | `sds run [--headless] [--bind ADDR] [--insecure]` | Start the daemon. With a dashboard in a terminal; without a TTY or with `--headless` logs only. Non-loopback binds require a token or explicit `--insecure`. |
-| `sds status [--json] [--events]` | All groups with state, containers, last request, time left until sleep. |
+| `sds status [--json] [--events]` | All groups with state, containers, last request, time left until sleep or, with [`busy_check`](configuration.md#busy-check), what keeps the group busy. |
 | `sds top` (alias `attach`) | Attach the terminal dashboard to the running daemon; `q` detaches, the daemon keeps running. `--demo` plays simulated groups instead (no daemon, no Docker). |
 | `sds wake <group> [--wait]` | Start a group; with `--wait` the command blocks until ready (non-zero exit code on failure). |
 | `sds sleep <group>` | Stop a group immediately. The next request wakes it again. |
@@ -25,7 +25,7 @@ variables `SDS_URL` / `SDS_TOKEN`.
 ## Terminal dashboard
 
 `sds run` in an interactive session shows a table of the groups (state, containers up, last
-request, a countdown bar until the group sleeps) and, for the selected group, a panel with
+request, a countdown bar until the group sleeps or the load that keeps it busy) and, for the selected group, a panel with
 its containers, warnings, last error, recent events and a per-second request sparkline. The
 panel sits next to the table in terminals 110 columns wide or more and below it otherwise;
 the log pane of all groups is shown from 30 rows up. The sparkline is computed by the
@@ -44,7 +44,7 @@ event history; `q` only detaches. One daemon per host serves every Compose proje
 there is no need to run `sds run` per project.
 
 `sds top --demo` runs the same dashboard against simulated groups (a blog, a shop, a failing
-legacy app, ...) with compressed timeouts, without a daemon, Docker or network. The header
+legacy app, a busy transcoder, ...) with compressed timeouts, without a daemon, Docker or network. The header
 shows a `DEMO` badge and `w`, `s` and `h` act on the simulation only. The simulation is
 deterministic, which makes it suitable for screenshots and terminal recordings.
 
@@ -65,7 +65,7 @@ the admin UI beyond the host behind a reverse proxy with TLS.
 |---|---|
 | `stopped` | All members stopped. The next request wakes the group. |
 | `starting` | `docker start` is running or the health check is not green yet. Requests are held or see the waiting page. |
-| `running` | All members running, traffic flows. `sleeps in` shows the remaining time. |
+| `running` | All members running, traffic flows. `sleeps in` shows the remaining time; a busy group has none and shows the reason instead (`busy: web: 34% CPU`). |
 | `stopping` | `docker stop` is running. A request in this phase leads to a restart right afterwards. |
 | `failed` | The last start failed (reason in `notes`/`last_error`). For 10 s requests are answered with 503 immediately, then the next request triggers a new attempt; `sds wake` and the dashboard retry at once. Containers that came up but never became healthy keep the group `failed` and are stopped after `idle_timeout`. |
 

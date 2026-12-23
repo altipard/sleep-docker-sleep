@@ -11,6 +11,8 @@ First step, always: `sds check` (configuration and discovery) and `sds status --
 | warning "sets different sds.* values" | members contradict each other | keep group-wide labels on one container |
 | group never sleeps | requests keep coming (monitoring, the proxy's health checks, crawlers) | `sds status` shows `requests`; point the proxy's health checks at a path that bypasses forward-auth, or choose intervals larger than `idle_timeout` |
 | group never sleeps (native proxy) | open keep-alive connection | `sds status` shows `N open`; limit the client |
+| group never sleeps (`busy_check`) | a background job or health check exceeds `busy_cpu` or `busy_net` | `busy` in `sds status --json` names the container and the load; raise the threshold or turn `busy_check` off |
+| warning "busy check failed, group stays awake" | Docker does not deliver stats for the named container (daemon overloaded, socket proxy blocks `/containers/<id>/stats`) | test `docker stats --no-stream <container>`; `sds sleep` still works |
 | group does not wake, browser shows 502 | request bypasses forward-auth (location without `auth_request`, wrong path) | compare with the proxy snippet; `curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9900/_sds/check/<group>` must return 200 and wake the group |
 | state `failed`, "not ready after 90s" | health check does not apply (wrong address, container without HEALTHCHECK but `health=docker` and start takes longer than `start_grace`) | check the address as seen from the `sds` process; raise `start_grace`/`start_timeout`; test the health URL with `curl` |
 | state `failed`, "container … is exited" | member crashes on start | `docker logs <container>`; often a missing dependency, set a restart policy |

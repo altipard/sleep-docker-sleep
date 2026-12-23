@@ -176,6 +176,7 @@ central inventory to maintain, and Compose is not required
 | `sds.enable` | | `true` puts the container under management. |
 | `sds.group` | Compose project | Containers with the same group start and stop together. |
 | `sds.idle_timeout` | `15m` | Stop the group after this long without a request. |
+| `sds.busy_check` | `false` | Also stay awake while a container uses CPU or network (`sds.busy_cpu`, `sds.busy_net`), for long downloads and background jobs. |
 | `sds.health` | `docker` | Readiness after a start: `docker` (HEALTHCHECK), `http://…`, `tcp://host:port`, `grace`. |
 | `sds.wake` | `hold` | `hold` the first request until ready, or serve a waiting `page`. |
 | `sds.keep_awake` | `false` | Never stop this group (databases shared by several stacks). |
@@ -238,8 +239,9 @@ browser ──▶ reverse proxy ──(forward-auth: /_sds/check/shop)──▶ 
    waiting page.
 4. Without a request for `sds.idle_timeout`, `sds` stops the group.
 
-Only requests that pass through your reverse proxy or the native proxy count as activity. What `sds` does not do is listed
-in [Limitations](docs/handbook/limitations.md).
+Only requests that pass through your reverse proxy or the native proxy count as activity;
+with `sds.busy_check=true`, CPU and network load of the containers keeps the group awake too.
+What `sds` does not do is listed in [Limitations](docs/handbook/limitations.md).
 
 ## Try it with the demo stack
 

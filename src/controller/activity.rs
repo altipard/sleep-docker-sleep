@@ -34,10 +34,6 @@ impl Activity {
         }
     }
 
-    pub fn idle_ms(&self) -> Option<u64> {
-        self.last_mono_ms().map(|l| mono_ms().saturating_sub(l))
-    }
-
     pub fn inflight(&self) -> u64 {
         self.inflight.load(Ordering::Relaxed)
     }

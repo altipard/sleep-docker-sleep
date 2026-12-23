@@ -49,13 +49,21 @@ internet connection is needed and no third-party script runs in the admin origin
       "wakes_total": 2,
       "sleeps_total": 1,
       "members": [
-        { "name": "shop-app-1", "id": "73b46efff4f4", "running": true, "health": "healthy" }
+        { "name": "shop-app-1", "id": "73b46efff4f4", "running": true, "health": "healthy",
+          "usage": { "cpu_millicores": 340, "memory_bytes": 186646528, "net_bytes_per_sec": 20480 } }
       ],
+      "usage": { "cpu_millicores": 340, "memory_bytes": 186646528, "net_bytes_per_sec": 20480 },
+      "last_usage": { "cpu_millicores": 340, "memory_bytes": 186646528, "net_bytes_per_sec": 20480 },
+      "busy": "shop-app-1: 34% CPU",
+      "last_busy_ms": 1792694668120,
       "last_error": null,
       "warnings": [],
       "source": "labels",
       "settings": {
         "idle_timeout": "15m",
+        "busy_check": true,
+        "busy_cpu": 5,
+        "busy_net": 50,
         "start_timeout": "1m 30s",
         "stop_timeout": "20s",
         "start_grace": "5s",
@@ -73,7 +81,18 @@ internet connection is needed and no third-party script runs in the admin origin
 ```
 
 Times are Unix milliseconds. The remaining time until sleep is
-`last_activity_ms + idle_timeout - now_ms` (only while `state = running`).
+`max(last_activity_ms, last_busy_ms) + idle_timeout - now_ms` (only while
+`state = running`; without `last_activity_ms`, `state_since_ms` takes its place). While
+`busy` is set there is none: the time starts when the load is over.
+
+`usage` is the average over the last 15 seconds: `cpu_millicores` (1000 = one core),
+`memory_bytes` (without the inactive page cache) and `net_bytes_per_sec` (received plus
+sent, `null` when Docker has no values, e.g. with host networking). A member's `usage` is
+`null` while it is not running or not measured yet; the first values appear about 15
+seconds after a start. The group's `usage` is the sum of its containers and `null` unless
+all of them are measured. `last_usage` keeps the last sum while the group sleeps and is
+`null` after a restart of `sds`. `busy` and `last_busy_ms` are only set with
+[`busy_check`](configuration.md#busy-check).
 
 `state`: `stopped`, `starting`, `running`, `stopping`, `failed`. `held` is `true` while
 the group is on hold (see [Operations](operations.md#keeping-a-group-down)).

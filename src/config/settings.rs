@@ -151,6 +151,13 @@ pub struct GroupSettings {
     /// Stop the group after this much time without a request (and no open connection).
     #[serde(with = "humantime_serde")]
     pub idle_timeout: Duration,
+    /// Also count CPU and network load as activity: a busy group is not put to sleep.
+    pub busy_check: bool,
+    /// With `busy_check`: a container using this much CPU is busy, in percent of one core.
+    pub busy_cpu: u32,
+    /// With `busy_check`: a container moving this much traffic (received plus sent) is busy,
+    /// in KiB/s.
+    pub busy_net: u32,
     /// Give up a wake-up after this long without becoming healthy.
     #[serde(with = "humantime_serde")]
     pub start_timeout: Duration,
@@ -175,6 +182,9 @@ impl Default for GroupSettings {
     fn default() -> Self {
         Self {
             idle_timeout: Duration::from_secs(15 * 60),
+            busy_check: false,
+            busy_cpu: 5,
+            busy_net: 50,
             start_timeout: Duration::from_secs(90),
             stop_timeout: Duration::from_secs(20),
             start_grace: Duration::from_secs(5),
@@ -191,6 +201,7 @@ impl GroupSettings {
     /// Reject values that would make a group unusable at runtime: a zero `idle_timeout`
     /// stops the group right after every wake, a zero `start_timeout` fails every wake, a
     /// zero `hold_timeout` or `max_waiters` turns every held request into an error.
+    /// `busy_cpu` and `busy_net` of zero would make every group busy forever.
     /// `stop_timeout` and `start_grace` may be zero (immediate kill, no grace).
     pub fn validate(&self) -> Result<(), String> {
         if self.idle_timeout.is_zero() {
@@ -205,6 +216,12 @@ impl GroupSettings {
         if self.max_waiters == 0 {
             return Err("max_waiters must be > 0".into());
         }
+        if self.busy_cpu == 0 {
+            return Err("busy_cpu must be > 0".into());
+        }
+        if self.busy_net == 0 {
+            return Err("busy_net must be > 0".into());
+        }
         Ok(())
     }
 }
@@ -216,6 +233,12 @@ impl GroupSettings {
 pub struct SettingsOverlay {
     #[serde(with = "humantime_serde", skip_serializing_if = "Option::is_none")]
     pub idle_timeout: Option<Duration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_check: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_cpu: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_net: Option<u32>,
     #[serde(with = "humantime_serde", skip_serializing_if = "Option::is_none")]
     pub start_timeout: Option<Duration>,
     #[serde(with = "humantime_serde", skip_serializing_if = "Option::is_none")]
@@ -239,6 +262,15 @@ impl SettingsOverlay {
     pub fn apply_to(&self, base: &mut GroupSettings) {
         if let Some(v) = self.idle_timeout {
             base.idle_timeout = v;
+        }
+        if let Some(v) = self.busy_check {
+            base.busy_check = v;
+        }
+        if let Some(v) = self.busy_cpu {
+            base.busy_cpu = v;
+        }
+        if let Some(v) = self.busy_net {
+            base.busy_net = v;
         }
         if let Some(v) = self.start_timeout {
             base.start_timeout = v;
@@ -306,6 +338,10 @@ mod tests {
         let zero = GroupSettings { idle_timeout: Duration::ZERO, ..GroupSettings::default() };
         assert!(zero.validate().is_err());
         let zero = GroupSettings { max_waiters: 0, ..GroupSettings::default() };
+        assert!(zero.validate().is_err());
+        let zero = GroupSettings { busy_cpu: 0, ..GroupSettings::default() };
+        assert!(zero.validate().is_err());
+        let zero = GroupSettings { busy_net: 0, ..GroupSettings::default() };
         assert!(zero.validate().is_err());
         // Immediate kill and no grace period are legitimate.
         let ok =

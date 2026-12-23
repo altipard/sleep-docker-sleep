@@ -37,6 +37,9 @@ cope with a database that is not ready yet need a restart policy
 | `sds.keep_awake` | `true` | The container is never stopped by `sds`. Documents intent, e.g. on the project's own proxy. |
 | `sds.group` | name | Explicit group instead of the Compose project. No whitespace or `/` (the name is part of `/_sds/check/<name>`). |
 | `sds.idle_timeout` | duration | See [Configuration](configuration.md#defaults-and-group-settings). |
+| `sds.busy_check` | `true`/`false` | CPU and network load keep the group awake, see [Busy check](configuration.md#busy-check). |
+| `sds.busy_cpu` | number | Percent of one core, without `%`. |
+| `sds.busy_net` | number | KiB/s, received plus sent. |
 | `sds.start_timeout` | duration | |
 | `sds.stop_timeout` | duration | |
 | `sds.start_grace` | duration | |
@@ -51,7 +54,7 @@ cope with a database that is not ready yet need a restart policy
 Unknown `sds.*` labels are errors: the container is ignored and `sds check` names the
 label. This prevents a typo like `sds.idle_timout` from silently activating the default.
 The same applies to values that would break at runtime (`sds.idle_timeout=0s`,
-`sds.max_waiters=0`). A container that carries `sds.*` labels but no `sds.enable=true`
+`sds.max_waiters=0`, `sds.busy_cpu=0`). A container that carries `sds.*` labels but no `sds.enable=true`
 is ignored with a warning; `sds.enable=false` silences it.
 
 A container belongs to exactly one group. If it is both listed in a `[groups.<name>]`

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::Source;
 use crate::config::GroupSettings;
-use crate::controller::{EventKind, GroupSnapshot, MemberSnapshot, SdsEvent, StateKind};
+use crate::controller::{EventKind, GroupSnapshot, MemberSnapshot, SdsEvent, StateKind, Usage};
 use crate::docker::{GroupSource, HealthState};
 
 /// Virtual time zero: 2026-01-01T00:00:00Z.
@@ -46,6 +46,8 @@ struct Script {
     /// Starts out running (with `requests`, `wakes`, `sleeps` already counted).
     running_at_start: bool,
     held_at_start: bool,
+    /// Has `busy_check` on and a job that uses CPU whenever the group runs.
+    busy: bool,
     totals: (u64, u64, u64),
 }
 
@@ -63,6 +65,7 @@ const SCRIPTS: &[Script] = &[
         intensity: 2,
         running_at_start: true,
         held_at_start: false,
+        busy: false,
         totals: (1_204, 31, 30),
     },
     Script {
@@ -78,6 +81,7 @@ const SCRIPTS: &[Script] = &[
         intensity: 5,
         running_at_start: true,
         held_at_start: false,
+        busy: false,
         totals: (48_730, 112, 111),
     },
     Script {
@@ -93,6 +97,7 @@ const SCRIPTS: &[Script] = &[
         intensity: 1,
         running_at_start: false,
         held_at_start: false,
+        busy: false,
         totals: (356, 14, 14),
     },
     Script {
@@ -108,6 +113,7 @@ const SCRIPTS: &[Script] = &[
         intensity: 2,
         running_at_start: false,
         held_at_start: false,
+        busy: false,
         totals: (92, 6, 6),
     },
     Script {
@@ -123,6 +129,7 @@ const SCRIPTS: &[Script] = &[
         intensity: 1,
         running_at_start: false,
         held_at_start: false,
+        busy: false,
         totals: (41, 3, 3),
     },
     Script {
@@ -138,6 +145,7 @@ const SCRIPTS: &[Script] = &[
         intensity: 1,
         running_at_start: false,
         held_at_start: false,
+        busy: false,
         totals: (27, 5, 4),
     },
     Script {
@@ -153,7 +161,25 @@ const SCRIPTS: &[Script] = &[
         intensity: 1,
         running_at_start: false,
         held_at_start: true,
+        busy: false,
         totals: (0, 2, 2),
+    },
+    // Last, so the traffic of the groups above (hashed from their index) stays the same.
+    Script {
+        name: "transcode",
+        members: &["transcode-worker"],
+        idle_s: 30,
+        start_s: 2,
+        fails: false,
+        warning: None,
+        period_s: 120,
+        active_s: 5,
+        offset_s: 40,
+        intensity: 1,
+        running_at_start: true,
+        held_at_start: false,
+        busy: true,
+        totals: (18, 4, 3),
     },
 ];
 
@@ -165,6 +191,23 @@ fn mix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// Made-up usage of one container; changes every 15 s like the real measurement.
+fn usage(g: &Group, member: u64, t: u64) -> Usage {
+    let seed = g.index << 8 | member;
+    let r = mix(seed ^ (t / 15_000).rotate_left(20));
+    Usage {
+        cpu_millicores: 2 + r % 120 + if g.script.busy { 800 } else { 0 },
+        // The memory of a container stays about the same.
+        memory_bytes: (40 + mix(seed) % 300) * 1024 * 1024 + r % (4 * 1024 * 1024),
+        net_bytes_per_sec: Some((r >> 32) % (40 * 1024)),
+    }
+}
+
+/// Usage of all containers of `g` at `t`.
+fn group_usage(g: &Group, t: u64) -> Option<Usage> {
+    (0u64..).zip(g.script.members).map(|(i, _)| usage(g, i, t)).reduce(Usage::plus)
+}
+
 struct Group {
     script: &'static Script,
     index: u64,
@@ -172,6 +215,7 @@ struct Group {
     held: bool,
     since: u64,
     last_activity: Option<u64>,
+    last_busy: Option<u64>,
     requests: u64,
     wakes: u64,
     sleeps: u64,
@@ -202,6 +246,7 @@ impl Sim {
                     held: script.held_at_start,
                     since: DEMO_EPOCH_MS.saturating_sub(10 * 60_000 + index * 37_000),
                     last_activity: running.then(|| DEMO_EPOCH_MS.saturating_sub(index * 4_000)),
+                    last_busy: None,
                     requests: script.totals.0,
                     wakes: script.totals.1,
                     sleeps: script.totals.2,
@@ -268,9 +313,12 @@ impl Sim {
                     self.groups[i].requests += requests;
                     self.groups[i].last_activity = Some(t);
                 }
+                if self.groups[i].script.busy {
+                    self.groups[i].last_busy = Some(t);
+                }
                 let g = &self.groups[i];
                 let idle = t.saturating_sub(g.last_activity.unwrap_or(g.since));
-                if idle >= g.script.idle_s * 1000 {
+                if !g.script.busy && idle >= g.script.idle_s * 1000 {
                     let why = format!("idle for {}", humantime::format_duration(Duration::from_secs(g.script.idle_s)));
                     self.begin_stop(i, &why);
                 }
@@ -402,7 +450,8 @@ impl Sim {
                     (true, true, _) => HealthState::Healthy,
                 };
                 let id = format!("{:012x}", mix(g.index << 8 | i) & 0xffff_ffff_ffff);
-                MemberSnapshot { name: (*name).into(), id, running, health }
+                let usage = (g.state == StateKind::Running).then(|| usage(g, i, self.t));
+                MemberSnapshot { name: (*name).into(), id, running, health, usage }
             })
             .collect()
     }
@@ -423,11 +472,20 @@ impl Sim {
                 wakes_total: g.wakes,
                 sleeps_total: g.sleeps,
                 members: self.members(g),
+                usage: (g.state == StateKind::Running).then(|| group_usage(g, self.t)).flatten(),
+                last_usage: match g.state {
+                    StateKind::Running => group_usage(g, self.t),
+                    _ => group_usage(g, g.since),
+                },
+                busy: (g.script.busy && g.state == StateKind::Running)
+                    .then(|| format!("{}: {}% CPU", g.script.members[0], usage(g, 0, self.t).cpu_millicores / 10)),
+                last_busy_ms: g.last_busy,
                 last_error: g.last_error.clone(),
                 warnings: g.script.warning.map(str::to_owned).into_iter().collect(),
                 source: GroupSource::Labels,
                 settings: GroupSettings {
                     idle_timeout: Duration::from_secs(g.script.idle_s),
+                    busy_check: g.script.busy,
                     ..GroupSettings::default()
                 },
             })
@@ -570,6 +628,19 @@ mod tests {
         for want in ["running", "stopped", "starting", "stopping", "failed"] {
             assert!(seen.contains(want), "state `{want}` never shown: {seen:?}");
         }
+    }
+
+    #[test]
+    fn busy_group_stays_awake_without_requests_until_it_is_told_to_sleep() {
+        let (src, clock) = source();
+        clock.store(100_000, Ordering::Relaxed);
+        let g = state(&src, "transcode");
+        assert_eq!(g.state, StateKind::Running);
+        assert!(g.busy.as_deref().is_some_and(|b| b.starts_with("transcode-worker: ") && b.ends_with("% CPU")));
+        assert_eq!(g.sleeps_in_ms(src.now_ms()), None);
+        src.sleep("transcode");
+        let g = state(&src, "transcode");
+        assert_eq!((g.state, g.busy), (StateKind::Stopping, None));
     }
 
     #[test]

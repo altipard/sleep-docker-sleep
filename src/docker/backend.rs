@@ -64,6 +64,18 @@ pub struct ContainerEvent {
     pub action: EventAction,
 }
 
+/// One reading of a running container's counters. Rates come from the difference of two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ContainerStats {
+    /// CPU time consumed since the container started, in nanoseconds.
+    pub cpu_ns: u64,
+    /// Memory in use without the inactive page cache.
+    pub memory_bytes: u64,
+    /// Bytes received plus sent since the start; `None` when Docker reports no interfaces
+    /// (e.g. host networking).
+    pub net_bytes: Option<u64>,
+}
+
 /// The subset of the Docker Engine API that `sds` needs.
 #[async_trait]
 pub trait Backend: Send + Sync + 'static {
@@ -75,6 +87,8 @@ pub trait Backend: Send + Sync + 'static {
     /// populated here; use [`Backend::inspect`] for those.
     async fn list(&self) -> Result<Vec<ContainerInfo>, BackendError>;
     async fn inspect(&self, id: &str) -> Result<ContainerInfo, BackendError>;
+    /// Current resource counters of a running container (one reading, no stream).
+    async fn stats(&self, id: &str) -> Result<ContainerStats, BackendError>;
     async fn start(&self, id: &str) -> Result<(), BackendError>;
     /// `docker stop` with the given grace period before SIGKILL.
     async fn stop(&self, id: &str, timeout: Duration) -> Result<(), BackendError>;

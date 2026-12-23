@@ -13,6 +13,10 @@
 //! Long operations (`docker start` + health probing, `docker stop`) run in a separate task
 //! so the actor keeps reacting to signals and container events meanwhile.
 //!
+//! While the group runs, its resource usage is measured every [`MEASURE_INTERVAL`], also in a
+//! separate task. A measurement belongs to one uninterrupted run of the containers: every
+//! state change drops it, so its values never leak into the next run.
+//!
 //! Inputs are lossless by construction: the desired [`GroupSpec`] arrives through a
 //! `watch` channel (latest value wins), wake and sleep are flags on [`Signals`], and
 //! shutdown is a [`CancellationToken`]. Policy such as the retry pause after a failed start
@@ -32,7 +36,8 @@ use super::handle::GroupHandle;
 use super::health::{Probe, probe};
 use super::signals::Signals;
 use super::snapshot::{GroupSnapshot, MemberSnapshot, StateKind};
-use super::time::{epoch_ms, mono_ms};
+use super::time::{epoch_ms, mono_ms, mono_to_epoch_ms};
+use super::usage::{Reading, Sample, Usage, measure};
 use crate::config::GroupSettings;
 use crate::docker::{Backend, BackendError, ContainerEvent, EventAction, GroupSpec, HealthState, MemberSpec};
 
@@ -42,6 +47,9 @@ const PROBE_INTERVAL: Duration = Duration::from_millis(500);
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Extra time granted to a running `docker stop` when the actor is shut down.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const MEASURE_INTERVAL: Duration = Duration::from_secs(15);
+/// Upper bound for one container's stats; well below [`MEASURE_INTERVAL`].
+const STATS_TIMEOUT: Duration = Duration::from_secs(5);
 /// Network/API budget after Docker's own stop grace period. Short in tests to keep the
 /// hanging-backend regression fast.
 #[cfg(not(test))]
@@ -54,11 +62,18 @@ const DOCKER_NETWORK_GRACE: Duration = Duration::from_millis(50);
 pub(super) struct Timing {
     pub tick: Duration,
     pub reconcile_every_ticks: u32,
+    pub measure_interval: Duration,
+    pub stats_timeout: Duration,
 }
 
 impl Default for Timing {
     fn default() -> Self {
-        Self { tick: Duration::from_secs(1), reconcile_every_ticks: 10 }
+        Self {
+            tick: Duration::from_secs(1),
+            reconcile_every_ticks: 10,
+            measure_interval: MEASURE_INTERVAL,
+            stats_timeout: STATS_TIMEOUT,
+        }
     }
 }
 
@@ -77,6 +92,9 @@ struct MemberStatus {
     spec: MemberSpec,
     running: bool,
     health: HealthState,
+    /// Last counters, the baseline for the next measurement.
+    sample: Option<Sample>,
+    usage: Option<Usage>,
 }
 
 /// Everything the registry keeps per actor.
@@ -121,6 +139,19 @@ pub(super) struct GroupActor {
     /// to a respawned actor so a group recreated by Compose stays on hold.
     held: bool,
     transition: Option<JoinHandle<Transition>>,
+    /// The measurement in flight; at most one.
+    measurement: Option<JoinHandle<Vec<Reading>>>,
+    /// Monotonic ms of the last measurement started in this run of the containers.
+    measure_started_mono_ms: Option<u64>,
+    /// Start of the measurement that read the current baselines.
+    baseline_started_mono_ms: Option<u64>,
+    /// Starts of the two measurements behind the current rates, if every container has one;
+    /// `None` after a failure.
+    measured_window: Option<(u64, u64)>,
+    measure_error: Option<String>,
+    last_usage: Option<Usage>,
+    /// Monotonic ms of the last measured load; only set with `busy_check`.
+    last_busy_mono_ms: Option<u64>,
 }
 
 /// Spawn the actor for `spec`.
@@ -141,7 +172,7 @@ pub(super) fn spawn(
         .members
         .iter()
         .cloned()
-        .map(|spec| MemberStatus { spec, running: false, health: HealthState::None })
+        .map(|spec| MemberStatus { spec, running: false, health: HealthState::None, sample: None, usage: None })
         .collect();
     let mut actor = GroupActor {
         spec,
@@ -169,6 +200,13 @@ pub(super) fn spawn(
         pending_wake: false,
         held,
         transition: None,
+        measurement: None,
+        measure_started_mono_ms: None,
+        baseline_started_mono_ms: None,
+        measured_window: None,
+        measure_error: None,
+        last_usage: None,
+        last_busy_mono_ms: None,
     };
     let (state_tx, state_rx) = watch::channel(actor.snapshot());
     actor.state_tx = state_tx;
@@ -215,23 +253,32 @@ impl GroupActor {
                 },
                 ev = self.container_events.recv(), if events_open => match ev {
                     Ok(ev) => self.on_container_event(ev),
-                    Err(broadcast::error::RecvError::Lagged(_)) => self.reconcile().await,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // A restart may be among the lost events: its counters start over.
+                        self.reset_measurement();
+                        self.reconcile().await;
+                    }
                     Err(broadcast::error::RecvError::Closed) => {
                         // No more events: periodic reconciliation is the only observation left.
                         tracing::warn!(group = %self.spec.name, "container event stream closed; relying on reconciliation");
                         events_open = false;
                     }
                 },
-                result = join_transition(&mut self.transition), if self.transition.is_some() => {
+                result = join_task(&mut self.transition), if self.transition.is_some() => {
                     self.transition = None;
                     match result {
                         Ok(t) => self.on_transition(t).await,
                         Err(e) => self.on_transition(Transition::StartFailed(format!("internal task failed: {e}"))).await,
                     }
                 }
+                result = join_task(&mut self.measurement), if self.measurement.is_some() => {
+                    self.measurement = None;
+                    self.on_measured(result);
+                }
                 _ = tick.tick() => {
                     ticks = ticks.wrapping_add(1);
                     self.check_idle();
+                    self.begin_measurement();
                     if ticks.is_multiple_of(self.timing.reconcile_every_ticks) && self.transition.is_none() {
                         self.reconcile().await;
                     }
@@ -244,6 +291,7 @@ impl GroupActor {
 
     /// Let a running `docker stop` finish; abandon a start (its containers stay as they are).
     async fn finish(mut self) {
+        self.reset_measurement();
         let Some(task) = self.transition.take() else {
             return;
         };
@@ -310,7 +358,13 @@ impl GroupActor {
 
     async fn on_update(&mut self, spec: GroupSpec) {
         let members_changed = spec.members != self.spec.members;
+        if members_changed || spec.settings != self.spec.settings {
+            self.reset_measurement();
+        }
         self.spec = spec;
+        if !self.spec.settings.busy_check {
+            self.last_busy_mono_ms = None;
+        }
         if !members_changed {
             return;
         }
@@ -329,6 +383,8 @@ impl GroupActor {
                     // a daemon that is unreachable right now does not flap a Running group.
                     running: known.map_or(self.state == StateKind::Running, |k| k.running),
                     health: known.map(|k| k.health).unwrap_or_default(),
+                    sample: None,
+                    usage: None,
                 }
             })
             .collect();
@@ -475,8 +531,9 @@ impl GroupActor {
         match self.state {
             StateKind::Running => {
                 // Without any request yet, measure from the moment the group became running.
-                let idle = self.activity.idle_ms().unwrap_or_else(|| now.saturating_sub(self.state_since_mono_ms));
-                if idle >= limit {
+                let last_request = self.activity.last_mono_ms().unwrap_or(self.state_since_mono_ms);
+                let last_active = last_request.max(self.last_busy_mono_ms.unwrap_or(0));
+                if now.saturating_sub(last_active) >= limit && self.measured_idle(last_request, now) {
                     self.begin_stop(false);
                 }
             }
@@ -492,6 +549,108 @@ impl GroupActor {
                 self.partial_since_mono_ms = None;
             }
         }
+    }
+
+    /// Whether the resource usage allows an automatic stop. With `busy_check` that takes a
+    /// recent measurement without load. The rates are averages, so the whole time they cover
+    /// must lie after the last request: otherwise the quiet time before it hides the work it
+    /// began.
+    fn measured_idle(&self, last_request: u64, now: u64) -> bool {
+        if !self.spec.settings.busy_check {
+            return true;
+        }
+        let max_age = u64::try_from(self.timing.measure_interval.as_millis()).unwrap_or(u64::MAX);
+        self.busy().is_none()
+            && self.measured_window.is_some_and(|(from, to)| from >= last_request && now.saturating_sub(to) <= max_age)
+    }
+
+    // ----- measurement ------------------------------------------------------------------
+
+    /// Start a measurement of the running group unless one is in flight or not due yet.
+    fn begin_measurement(&mut self) {
+        let interval = u64::try_from(self.timing.measure_interval.as_millis()).unwrap_or(u64::MAX);
+        let now = mono_ms();
+        if self.state != StateKind::Running
+            || self.measurement.is_some()
+            || self.measure_started_mono_ms.is_some_and(|at| now.saturating_sub(at) < interval)
+        {
+            return;
+        }
+        self.measure_started_mono_ms = Some(now);
+        let members: Vec<MemberSpec> = self.members.iter().map(|m| m.spec.clone()).collect();
+        self.measurement = Some(tokio::spawn(measure(Arc::clone(&self.backend), members, self.timing.stats_timeout)));
+    }
+
+    fn on_measured(&mut self, result: Result<Vec<Reading>, tokio::task::JoinError>) {
+        let mut readings = match result {
+            Ok(readings) => readings,
+            Err(e) => {
+                let reason = format!("internal task failed: {e}");
+                self.members.iter().map(|m| (m.spec.id.clone(), Err(reason.clone()))).collect()
+            }
+        };
+        let mut errors = Vec::new();
+        for m in &mut self.members {
+            let reading = readings.iter().position(|(id, _)| *id == m.spec.id).map(|i| readings.swap_remove(i).1);
+            let sample = match reading {
+                Some(Ok(sample)) => Some(sample),
+                Some(Err(e)) => {
+                    errors.push(format!("container `{}`: {e}", m.spec.name));
+                    None
+                }
+                None => None,
+            };
+            // A failed reading also drops the baseline: an average over the gap could hide
+            // current load.
+            m.usage = sample.zip(m.sample).and_then(|(now, before)| now.usage_since(&before));
+            m.sample = sample;
+        }
+        let usage = self.usage();
+        self.last_usage = usage.or(self.last_usage);
+        self.measured_window = usage.and(self.baseline_started_mono_ms.zip(self.measure_started_mono_ms));
+        self.baseline_started_mono_ms = self.measure_started_mono_ms;
+        if self.busy().is_some() {
+            self.last_busy_mono_ms = Some(mono_ms());
+        }
+        let error = (!errors.is_empty()).then(|| errors.join("; "));
+        if let Some(e) = &error {
+            if self.spec.settings.busy_check && self.measure_error.is_none() {
+                tracing::warn!(group = %self.spec.name, "busy check failed, group stays awake: {e}");
+            } else {
+                tracing::debug!(group = %self.spec.name, "measurement failed: {e}");
+            }
+        }
+        self.measure_error = error;
+    }
+
+    /// Forget everything measured in this run of the containers, including a measurement in
+    /// flight. `last_usage` stays.
+    fn reset_measurement(&mut self) {
+        if let Some(task) = self.measurement.take() {
+            task.abort();
+        }
+        self.measure_started_mono_ms = None;
+        self.baseline_started_mono_ms = None;
+        self.measured_window = None;
+        self.measure_error = None;
+        for m in &mut self.members {
+            m.sample = None;
+            m.usage = None;
+        }
+    }
+
+    /// Usage of the whole group; `None` until every container has been measured.
+    fn usage(&self) -> Option<Usage> {
+        self.members.iter().map(|m| m.usage).reduce(|a, b| Some(a?.plus(b?))).flatten()
+    }
+
+    /// Which container keeps the group busy, and why. Always `None` without `busy_check`.
+    fn busy(&self) -> Option<String> {
+        let settings = &self.spec.settings;
+        if !settings.busy_check {
+            return None;
+        }
+        self.members.iter().find_map(|m| Some(format!("{}: {}", m.spec.name, m.usage?.busy_reason(settings)?)))
     }
 
     // ----- observation ------------------------------------------------------------------
@@ -510,6 +669,10 @@ impl GroupActor {
             EventAction::Create | EventAction::Destroy | EventAction::Rename | EventAction::Other(_) => return,
         }
         let name = member.spec.name.clone();
+        if !matches!(ev.action, EventAction::Health(_)) {
+            // Restarted, possibly without an observed state change: its counters start over.
+            self.reset_measurement();
+        }
         self.settle(&format!("container `{name}`"));
     }
 
@@ -588,6 +751,7 @@ impl GroupActor {
 
     fn set_state(&mut self, state: StateKind) {
         if self.state != state {
+            self.reset_measurement();
             self.state = state;
             self.state_since_ms = epoch_ms();
             self.state_since_mono_ms = mono_ms();
@@ -599,6 +763,12 @@ impl GroupActor {
     }
 
     fn snapshot(&self) -> GroupSnapshot {
+        let mut warnings = self.spec.warnings.clone();
+        if self.spec.settings.busy_check
+            && let Some(e) = &self.measure_error
+        {
+            warnings.push(format!("busy check failed, group stays awake: {e}"));
+        }
         GroupSnapshot {
             name: self.spec.name.clone(),
             state: self.state,
@@ -606,7 +776,7 @@ impl GroupActor {
             state_since_ms: self.state_since_ms,
             state_since_mono_ms: self.state_since_mono_ms,
             failed_at_mono_ms: self.failed_at_mono_ms,
-            last_activity_ms: self.activity.last_mono_ms().map(super::time::mono_to_epoch_ms),
+            last_activity_ms: self.activity.last_mono_ms().map(mono_to_epoch_ms),
             inflight: self.activity.inflight(),
             requests_total: self.activity.requests_total(),
             wakes_total: self.wakes,
@@ -619,10 +789,15 @@ impl GroupActor {
                     id: m.spec.id.chars().take(12).collect(),
                     running: m.running,
                     health: m.health,
+                    usage: m.usage,
                 })
                 .collect(),
+            usage: self.usage(),
+            last_usage: self.last_usage,
+            busy: self.busy(),
+            last_busy_ms: self.last_busy_mono_ms.map(mono_to_epoch_ms),
             last_error: self.last_error.clone(),
-            warnings: self.spec.warnings.clone(),
+            warnings,
             source: self.spec.source,
             settings: self.spec.settings.clone(),
         }
@@ -641,12 +816,10 @@ impl GroupActor {
     }
 }
 
-/// Resolve a running transition, or pend forever when there is none (the `select!` arm is
+/// Resolve a running task, or pend forever when there is none (the `select!` arm is
 /// disabled in that case anyway).
-async fn join_transition(
-    transition: &mut Option<JoinHandle<Transition>>,
-) -> Result<Transition, tokio::task::JoinError> {
-    match transition.as_mut() {
+async fn join_task<T>(task: &mut Option<JoinHandle<T>>) -> Result<T, tokio::task::JoinError> {
+    match task.as_mut() {
         Some(t) => t.await,
         None => std::future::pending().await,
     }
@@ -728,7 +901,7 @@ pub(super) mod tests {
 
     use super::*;
     use crate::controller::WakeOutcome;
-    use crate::docker::{ContainerInfo, GroupSource};
+    use crate::docker::{ContainerInfo, ContainerStats, GroupSource};
 
     /// In-memory backend: containers flip state on start/stop; optional failure injection.
     #[derive(Default)]
@@ -744,6 +917,18 @@ pub(super) mod tests {
         pub start_calls: Mutex<Vec<String>>,
         pub stop_calls: Mutex<Vec<String>>,
         pub events: Mutex<Option<broadcast::Sender<ContainerEvent>>>,
+        /// Load of every container, as counters that grow with time.
+        load: Mutex<Load>,
+        pub fail_stats: Mutex<Option<String>>,
+        pub hang_stats: bool,
+        pub stats_calls: Mutex<Vec<String>>,
+    }
+
+    #[derive(Default)]
+    struct Load {
+        millicores: u64,
+        since_ms: u64,
+        cpu_ns: u64,
     }
 
     impl MockBackend {
@@ -768,6 +953,24 @@ pub(super) mod tests {
                     has_healthcheck: false,
                 },
             );
+        }
+
+        pub fn set_load(&self, millicores: u64) {
+            self.advance_load();
+            self.load.lock().unwrap().millicores = millicores;
+        }
+
+        pub fn set_cpu_counter(&self, cpu_ns: u64) {
+            self.advance_load();
+            self.load.lock().unwrap().cpu_ns = cpu_ns;
+        }
+
+        fn advance_load(&self) -> u64 {
+            let mut load = self.load.lock().unwrap();
+            let now = mono_ms();
+            load.cpu_ns += (now - load.since_ms) * 1_000 * load.millicores;
+            load.since_ms = now;
+            load.cpu_ns
         }
 
         pub fn set_running(&self, name: &str, running: bool) {
@@ -798,6 +1001,16 @@ pub(super) mod tests {
                 return Err(BackendError::Unreachable(msg));
             }
             self.containers.lock().unwrap().get(id).cloned().ok_or_else(|| BackendError::NotFound(id.into()))
+        }
+        async fn stats(&self, id: &str) -> Result<ContainerStats, BackendError> {
+            self.stats_calls.lock().unwrap().push(id.to_owned());
+            if self.hang_stats {
+                std::future::pending().await
+            }
+            if let Some(msg) = self.fail_stats.lock().unwrap().clone() {
+                return Err(BackendError::Unreachable(msg));
+            }
+            Ok(ContainerStats { cpu_ns: self.advance_load(), memory_bytes: 1024, net_bytes: Some(0) })
         }
         async fn start(&self, id: &str) -> Result<(), BackendError> {
             self.start_calls.lock().unwrap().push(id.to_owned());
@@ -872,7 +1085,12 @@ pub(super) mod tests {
         }
     }
 
-    const FAST_TIMING: Timing = Timing { tick: Duration::from_millis(100), reconcile_every_ticks: 3 };
+    const FAST_TIMING: Timing = Timing {
+        tick: Duration::from_millis(100),
+        reconcile_every_ticks: 3,
+        measure_interval: Duration::from_millis(400),
+        stats_timeout: Duration::from_secs(30),
+    };
 
     async fn wait_state(handle: &GroupHandle, state: StateKind) -> GroupSnapshot {
         let mut rx = handle.subscribe();
@@ -1258,5 +1476,249 @@ pub(super) mod tests {
         wait_state(&link.handle, StateKind::Stopped).await;
         link.cancel.cancel();
         tokio::time::timeout(Duration::from_secs(2), link.task).await.expect("actor did not exit").unwrap();
+    }
+
+    fn busy_settings() -> GroupSettings {
+        GroupSettings { busy_check: true, ..fast_settings() }
+    }
+
+    async fn wait_snapshot(
+        handle: &GroupHandle,
+        what: &str,
+        want: impl FnMut(&GroupSnapshot) -> bool,
+    ) -> GroupSnapshot {
+        let mut rx = handle.subscribe();
+        tokio::time::timeout(Duration::from_secs(10), rx.wait_for(want)).await.expect(what).expect("actor gone").clone()
+    }
+
+    #[tokio::test]
+    async fn busy_group_stays_awake_and_sleeps_a_full_timeout_after_the_load() {
+        let backend = MockBackend::with(&["app"], true);
+        backend.set_load(300);
+        let (link, _bus, _ev) = setup(Arc::clone(&backend), spec(&["app"], busy_settings()));
+        let handle = &link.handle;
+        let snap = wait_snapshot(handle, "never busy", |s| s.busy.is_some()).await;
+        assert!(
+            snap.busy.as_deref().is_some_and(|b| b.starts_with("app: ") && b.ends_with("% CPU")),
+            "{:?}",
+            snap.busy
+        );
+        assert!(snap.last_busy_ms.is_some());
+        assert_eq!(snap.usage, snap.members[0].usage);
+        let requests_until = snap.last_activity_ms.unwrap();
+        // Well past idle_timeout (1.5 s) without a request.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let snap = handle.snapshot();
+        assert_eq!(snap.state, StateKind::Running);
+        // Load is not a request.
+        assert_eq!(snap.requests_total, 0);
+        assert!(snap.last_activity_ms.unwrap().abs_diff(requests_until) < 100);
+        assert_eq!(snap.sleeps_in_ms(epoch_ms()), None);
+
+        backend.set_load(0);
+        let snap = wait_snapshot(handle, "still busy", |s| s.busy.is_none()).await;
+        assert_eq!(snap.state, StateKind::Running);
+        assert!(snap.sleeps_in_ms(epoch_ms()).unwrap() > 0, "countdown starts after the load");
+        let snap = wait_state(handle, StateKind::Stopped).await;
+        let quiet_ms = epoch_ms() - snap.last_busy_ms.unwrap();
+        assert!(quiet_ms >= 1450, "slept {quiet_ms} ms after the last load");
+        assert_eq!(snap.busy, None);
+    }
+
+    #[tokio::test]
+    async fn load_does_not_matter_without_busy_check() {
+        let backend = MockBackend::with(&["app"], true);
+        backend.set_load(900);
+        let (link, _bus, _ev) = setup(Arc::clone(&backend), spec(&["app"], fast_settings()));
+        let snap = wait_snapshot(&link.handle, "not measured", |s| s.usage.is_some()).await;
+        assert_eq!((snap.busy, snap.last_busy_ms), (None, None));
+        wait_state(&link.handle, StateKind::Stopped).await;
+    }
+
+    #[tokio::test]
+    async fn failed_measurement_without_busy_check_is_silent() {
+        let backend = MockBackend::with(&["app"], true);
+        *backend.fail_stats.lock().unwrap() = Some("no stats".into());
+        let (link, _bus, _ev) = setup(Arc::clone(&backend), spec(&["app"], fast_settings()));
+        wait_state(&link.handle, StateKind::Running).await;
+        let snap = wait_state(&link.handle, StateKind::Stopped).await;
+        assert_eq!(snap.sleeps_total, 1);
+        assert!(!backend.stats_calls.lock().unwrap().is_empty());
+        assert!(snap.warnings.is_empty());
+        assert_eq!(snap.last_usage, None);
+    }
+
+    #[tokio::test]
+    async fn failed_measurement_keeps_the_group_awake_with_a_warning() {
+        let backend = MockBackend::with(&["app"], true);
+        *backend.fail_stats.lock().unwrap() = Some("no stats".into());
+        let (link, _bus, _ev) = setup(Arc::clone(&backend), spec(&["app"], busy_settings()));
+        let handle = &link.handle;
+        let snap = wait_snapshot(handle, "no warning", |s| !s.warnings.is_empty()).await;
+        assert!(snap.warnings[0].contains("`app`") && snap.warnings[0].contains("no stats"), "{:?}", snap.warnings);
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(handle.snapshot().state, StateKind::Running);
+        *backend.fail_stats.lock().unwrap() = None;
+        let snap = wait_snapshot(handle, "warning stays", |s| s.warnings.is_empty()).await;
+        assert_eq!(snap.state, StateKind::Running, "one reading is not a measurement yet");
+        wait_state(handle, StateKind::Stopped).await;
+    }
+
+    #[tokio::test]
+    async fn hanging_measurement_blocks_neither_sleep_nor_wake_nor_hold() {
+        let mut backend = MockBackend::default();
+        backend.add("app", true);
+        backend.hang_stats = true;
+        let backend = Arc::new(backend);
+        let (link, _bus, _ev) = setup(Arc::clone(&backend), spec(&["app"], busy_settings()));
+        let handle = &link.handle;
+        let measuring = async |n: usize| {
+            wait_state(handle, StateKind::Running).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while backend.stats_calls.lock().unwrap().len() < n {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("no measurement started");
+        };
+        measuring(1).await;
+        // Several intervals later the first one still hangs and no second one was started;
+        // idle_timeout has passed, but nothing was measured.
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        assert_eq!(backend.stats_calls.lock().unwrap().len(), 1);
+        assert_eq!(handle.snapshot().state, StateKind::Running);
+
+        let started = Instant::now();
+        handle.request_sleep();
+        wait_state(handle, StateKind::Stopped).await;
+        assert_eq!(handle.ensure_ready().await, WakeOutcome::Ready);
+        measuring(2).await;
+        handle.hold();
+        assert!(wait_state(handle, StateKind::Stopped).await.held);
+        // Far below `stats_timeout` (30 s).
+        assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn counter_reset_is_not_reported_as_usage() {
+        let backend = MockBackend::with(&["app"], true);
+        backend.set_load(300);
+        // Hours of CPU time, so the counter cannot catch up right after the reset.
+        backend.set_cpu_counter(10_000_000_000_000);
+        let settings = GroupSettings { idle_timeout: Duration::from_secs(60), ..busy_settings() };
+        let (link, _bus, _ev) = setup(Arc::clone(&backend), spec(&["app"], settings));
+        let handle = &link.handle;
+        wait_snapshot(handle, "not measured", |s| s.usage.is_some()).await;
+        // Restarted unnoticed: the next round has no rate, the one after is right again.
+        backend.set_cpu_counter(0);
+        let snap = wait_snapshot(handle, "reset not noticed", |s| s.usage.is_none()).await;
+        assert_eq!((snap.state, snap.busy), (StateKind::Running, None));
+        assert!(snap.last_usage.is_some() && snap.warnings.is_empty());
+        let usage = wait_snapshot(handle, "no usage after reset", |s| s.usage.is_some()).await.usage.unwrap();
+        assert!((200..=400).contains(&usage.cpu_millicores), "{usage:?}");
+    }
+
+    #[tokio::test]
+    async fn restart_event_drops_the_measurement() {
+        let backend = MockBackend::with(&["app"], true);
+        let settings = GroupSettings { idle_timeout: Duration::from_secs(60), ..busy_settings() };
+        let (link, _bus, ev) = setup(Arc::clone(&backend), spec(&["app"], settings));
+        wait_snapshot(&link.handle, "not measured", |s| s.usage.is_some()).await;
+        // The `die` before it was missed.
+        ev.send(ContainerEvent { id: "id-app".into(), name: None, action: EventAction::Start }).unwrap();
+        let snap = wait_snapshot(&link.handle, "old usage kept", |s| s.usage.is_none()).await;
+        assert_eq!(snap.state, StateKind::Running);
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_below_the_interval_waits_for_a_measurement() {
+        let backend = MockBackend::with(&["app"], true);
+        backend.set_load(300);
+        let settings = GroupSettings { idle_timeout: Duration::from_millis(100), ..busy_settings() };
+        let (link, _bus, _ev) = setup(Arc::clone(&backend), spec(&["app"], settings));
+        let handle = &link.handle;
+        wait_snapshot(handle, "slept before the load was measured", |s| s.busy.is_some()).await;
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(handle.snapshot().sleeps_total, 0, "still busy in every measurement");
+        backend.set_load(0);
+        wait_state(handle, StateKind::Stopped).await;
+    }
+
+    #[tokio::test]
+    async fn load_started_by_the_last_request_is_not_averaged_away() {
+        let backend = MockBackend::with(&["app"], true);
+        let settings = GroupSettings { idle_timeout: Duration::from_millis(100), ..busy_settings() };
+        let (link, _bus, _ev) = setup(Arc::clone(&backend), spec(&["app"], settings));
+        let handle = &link.handle;
+        wait_state(handle, StateKind::Running).await;
+        // Requests keep the group awake until right before the third measurement.
+        let mut second = None;
+        while second.is_none_or(|at: Instant| at.elapsed() < Duration::from_millis(370)) {
+            handle.touch();
+            if second.is_none() && backend.stats_calls.lock().unwrap().len() >= 2 {
+                second = Some(Instant::now());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The last one starts a job at twice the threshold. The third measurement sees it for
+        // a few ms of its 400 ms only.
+        handle.touch();
+        backend.set_load(100);
+        let snap = wait_snapshot(handle, "neither busy nor stopped", |s| s.busy.is_some() || s.sleeps_total > 0).await;
+        assert_eq!((snap.state, snap.sleeps_total), (StateKind::Running, 0));
+    }
+
+    #[tokio::test]
+    async fn lost_events_drop_the_measurement() {
+        let backend = MockBackend::with(&["app"], true);
+        let settings = GroupSettings { idle_timeout: Duration::from_secs(60), ..busy_settings() };
+        let (link, _bus, ev) = setup(Arc::clone(&backend), spec(&["app"], settings));
+        wait_snapshot(&link.handle, "not measured", |s| s.usage.is_some()).await;
+        // More than the channel holds, without letting the actor read in between.
+        for _ in 0..40 {
+            ev.send(ContainerEvent { id: "id-other".into(), name: None, action: EventAction::Start }).unwrap();
+        }
+        let snap = wait_snapshot(&link.handle, "old usage kept", |s| s.usage.is_none()).await;
+        assert_eq!(snap.state, StateKind::Running);
+    }
+
+    #[tokio::test]
+    async fn last_usage_survives_sleep() {
+        let backend = MockBackend::with(&["app", "db"], true);
+        backend.set_load(100);
+        let (link, _bus, _ev) = setup(Arc::clone(&backend), spec(&["app", "db"], fast_settings()));
+        let handle = &link.handle;
+        let snap = wait_snapshot(handle, "not measured", |s| s.usage.is_some()).await;
+        assert_eq!(snap.usage.unwrap().memory_bytes, 2048);
+        assert_eq!(snap.usage, snap.last_usage);
+        handle.request_sleep();
+        let snap = wait_state(handle, StateKind::Stopped).await;
+        assert_eq!(snap.usage, None);
+        assert!(snap.members.iter().all(|m| m.usage.is_none()));
+        assert_eq!(snap.last_usage.unwrap().memory_bytes, 2048);
+    }
+
+    #[tokio::test]
+    async fn switching_busy_check_off_drops_its_values() {
+        let backend = MockBackend::with(&["app"], true);
+        backend.set_load(300);
+        let (link, _bus, _ev) = setup(Arc::clone(&backend), spec(&["app"], busy_settings()));
+        wait_snapshot(&link.handle, "never busy", |s| s.busy.is_some()).await;
+        link.spec_tx.send_replace(spec(&["app"], fast_settings()));
+        let snap = wait_snapshot(&link.handle, "still busy", |s| s.busy.is_none()).await;
+        assert_eq!(snap.last_busy_ms, None);
+        wait_state(&link.handle, StateKind::Stopped).await;
+    }
+
+    #[tokio::test]
+    async fn measuring_is_bounded_by_its_timeout() {
+        let backend = MockBackend { hang_stats: true, ..MockBackend::default() };
+        let members = spec(&["app", "db"], fast_settings()).members;
+        let started = Instant::now();
+        let readings = measure(Arc::new(backend), members, Duration::from_millis(50)).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(readings.len(), 2);
+        assert!(readings.iter().all(|(_, r)| r.as_ref().is_err_and(|e| e.contains("timed out"))));
     }
 }

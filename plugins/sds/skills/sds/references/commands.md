@@ -24,12 +24,22 @@ They also accept:
 
 | Command | Arguments and flags | Notes |
 |---|---|---|
-| `sds status` | `--json`, `--events` | Table of groups: state, members, requests, last request, sleeps in, idle timeout, notes (warnings and `last_error`). `--json` prints the full snapshot; `--events` adds the last 30 events. |
+| `sds status` | `--json`, `--events` | Table of groups: state, members, requests, last request, sleeps in, idle timeout, notes (`busy: <container>: <load>`, warnings and `last_error`). A busy group has no `sleeps in`. `--json` prints the full snapshot; `--events` adds the last 30 events. |
 | `sds wake <group>` | `--wait` | Starts the group. `--wait` blocks until it is ready or until the group's `hold_timeout` (default 60 s); then it prints `error: 504 Gateway Timeout: timeout` although the start may still succeed (ground rule 3). |
 | `sds sleep <group>` | | Stops the group now; the next request through the proxy wakes it. |
 | `sds hold <group>` | | Stops the group and blocks wakes until `sds release`. No TTL option; the hold lives in the daemon's memory and ends with `sds release` or a restart of sds (ground rule 6). |
 | `sds release <group>` | | Lifts a hold; the next request wakes the group. |
-| `sds top` | `--demo` | Terminal dashboard (alias `sds attach`). Needs an interactive terminal, so the user runs it. `--demo` plays simulated groups without Docker or a daemon. |
+| `sds top` | `--demo` | Terminal dashboard (alias `sds attach`); a busy group shows the reason instead of the countdown. Needs an interactive terminal, so the user runs it. `--demo` plays simulated groups without Docker or a daemon. |
+
+Resource usage is only in `sds status --json`, measured every 15 s for every running group:
+
+| Field | Meaning |
+|---|---|
+| `groups[].members[].usage` | `cpu_millicores` (1000 = one core), `memory_bytes`, `net_bytes_per_sec` (received plus sent, `null` when not measurable, e.g. host networking). `null` while the container is not running or not measured yet. |
+| `groups[].usage` | Sum of the containers; `null` unless the group is running and measured. |
+| `groups[].last_usage` | Last sum, kept while the group sleeps; `null` after a restart of sds. |
+| `groups[].busy` | Why the group stays awake, e.g. `web: 34% CPU`; only with `sds.busy_check=true`. |
+| `groups[].last_busy_ms` | Unix ms of the last measured load; only with `sds.busy_check=true`. |
 
 Group states: `stopped`, `starting`, `running`, `stopping`, `failed`. A held group shows
 `(held)` after its state in the table.

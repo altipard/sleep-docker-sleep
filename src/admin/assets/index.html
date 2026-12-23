@@ -123,8 +123,8 @@
   function fmtTime(ms) { return new Date(ms).toLocaleTimeString(); }
   function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
   function sleepsIn(g, now) {
-    if (g.state !== 'running') return null;
-    const last = g.last_activity_ms || g.state_since_ms;
+    if (g.state !== 'running' || g.busy) return null;
+    const last = Math.max(g.last_activity_ms || g.state_since_ms, g.last_busy_ms || 0);
     return last + durMs(g.settings.idle_timeout) - now;
   }
   function durMs(h) {
