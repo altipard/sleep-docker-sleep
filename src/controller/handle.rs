@@ -129,11 +129,11 @@ impl GroupHandle {
             // The actor would ignore the wake anyway; answer without holding the request.
             return WakeOutcome::Failed(before.last_error.clone().unwrap_or_else(|| "start failed".into()));
         }
-        self.request_wake();
         if mode.unwrap_or(before.settings.wake) == WakeMode::Page {
+            self.request_wake();
             return WakeOutcome::Starting;
         }
-        self.wait_for_start(&before).await
+        self.wait_for_start(&before, Self::request_wake).await
     }
 
     /// Operator wake that blocks until the group is ready (`POST …/wake?wait=true`).
@@ -145,13 +145,16 @@ impl GroupHandle {
         if before.held {
             return WakeOutcome::Held;
         }
-        self.force_wake();
-        self.wait_for_start(&before).await
+        self.wait_for_start(&before, Self::force_wake).await
     }
 
-    /// Take a waiter slot and wait for the start triggered after `before` was taken.
-    async fn wait_for_start(&self, before: &GroupSnapshot) -> WakeOutcome {
-        let Some(_slot) = self.activity.try_wait(before.settings.max_waiters) else {
+    /// Take a waiter slot, `wake` the group and wait for the start triggered after `before`
+    /// was taken.
+    async fn wait_for_start(&self, before: &GroupSnapshot, wake: fn(&Self)) -> WakeOutcome {
+        // The slot first: the actor drops a wake for a later sleep only if nobody waits.
+        let slot = self.activity.try_wait(before.settings.max_waiters);
+        wake(self);
+        let Some(_slot) = slot else {
             return WakeOutcome::Overloaded;
         };
         // Joining an attempt already in progress: its counter increment has happened, so
@@ -167,9 +170,7 @@ impl GroupHandle {
         let waited = tokio::time::timeout(
             timeout,
             rx.wait_for(|s| {
-                s.state == StateKind::Running
-                    || s.held
-                    || (s.state == StateKind::Failed && s.wakes_total > wakes_before)
+                s.state == StateKind::Running || s.held || (s.wakes_total > wakes_before && s.start_failed())
             }),
         )
         .await;
@@ -186,6 +187,12 @@ impl GroupHandle {
 }
 
 impl GroupSnapshot {
+    /// Whether the last start attempt failed. The group may be past `Failed` already: a sleep
+    /// or hold stops what the attempt left running, and a `watch` shows only the latest state.
+    fn start_failed(&self) -> bool {
+        self.state == StateKind::Failed || (self.state != StateKind::Starting && self.failed_at_mono_ms.is_some())
+    }
+
     /// `true` while a failed start is inside [`FAILED_RETRY_INTERVAL`]; traffic-driven wakes
     /// are ignored by the actor during that window.
     pub fn in_retry_pause(&self) -> bool {

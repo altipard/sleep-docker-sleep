@@ -33,6 +33,10 @@ curl -fsSL https://raw.githubusercontent.com/altipard/sleep-docker-sleep/main/in
 The installer verifies the release and installs to `/usr/local/bin`, or to `~/.local/bin` if
 that is not writable. Look around first, without Docker or a daemon: `sds top --demo`.
 
+Coding agent: `claude plugin install sds --marketplace altipard/sleep-docker-sleep` adds a
+Claude Code plugin with guidance for setting up and operating sds through its CLI (see the
+handbook chapter "Coding agents").
+
 <details>
 <summary>specific version, verification, by hand, cargo or container</summary>
 
@@ -149,11 +153,13 @@ group, plus health, recent events and a request sparkline for the selected one. 
 
 ### The same in the browser
 
-The web overview at `http://127.0.0.1:9900/` shows groups, counters and the event log live,
-with buttons for wake, sleep, hold and release.
+The web overview at `http://127.0.0.1:9900/` shows every group live: what keeps it awake or
+when it sleeps, CPU and memory, and roughly how much memory sleep has freed. Buttons wake,
+sleep, hold and release a group; a click on a row shows its containers, events and settings,
+ready to copy as labels.
 
 <p align="center">
-  <img src="assets/screenshots/overview.png" alt="The sds web overview: groups with their state, request counters and the time until they fall asleep" width="900">
+  <img src="assets/screenshots/overview.png" alt="The sds web overview: a summary of sleeping groups and freed memory, a table of groups with state, CPU, memory, last request and time until sleep, and the event log" width="900">
 </p>
 
 ### Containers opt in with a label
@@ -172,6 +178,7 @@ central inventory to maintain, and Compose is not required
 | `sds.enable` | | `true` puts the container under management. |
 | `sds.group` | Compose project | Containers with the same group start and stop together. |
 | `sds.idle_timeout` | `15m` | Stop the group after this long without a request. |
+| `sds.busy_check` | `false` | Also stay awake while a container uses CPU or network (`sds.busy_cpu`, `sds.busy_net`), for long downloads and background jobs. |
 | `sds.health` | `docker` | Readiness after a start: `docker` (HEALTHCHECK), `http://…`, `tcp://host:port`, `grace`. |
 | `sds.wake` | `hold` | `hold` the first request until ready, or serve a waiting `page`. |
 | `sds.keep_awake` | `false` | Never stop this group (databases shared by several stacks). |
@@ -234,20 +241,23 @@ browser ──▶ reverse proxy ──(forward-auth: /_sds/check/shop)──▶ 
    waiting page.
 4. Without a request for `sds.idle_timeout`, `sds` stops the group.
 
-Only requests that pass through your reverse proxy or the native proxy count as activity. What `sds` does not do is listed
-in [Limitations](docs/handbook/limitations.md).
+Only requests that pass through your reverse proxy or the native proxy count as activity;
+with `sds.busy_check=true`, CPU and network load of the containers keeps the group awake too.
+What `sds` does not do is listed in [Limitations](docs/handbook/limitations.md).
 
 ## Try it with the demo stack
 
-[`examples/demo`](examples/demo/README.md) starts ten tiny web servers with idle timeouts
-between 20 and 60 seconds and a script that sends random requests through `sds`. Within a
-minute the dashboard shows groups falling asleep, waking on a request and serving again.
+[`examples/demo`](examples/demo/README.md) starts eleven groups with idle timeouts between
+20 and 60 seconds behind all three ways `sds` sees traffic: the native HTTP proxy,
+forward-auth through Caddy and the native TCP proxy in front of Redis. A script sends
+random requests; within a minute the dashboard shows groups falling asleep, waking on a
+request and serving again.
 
 ```bash
 cd examples/demo
 docker compose up -d
-sds run          # second terminal
-./traffic.sh     # third terminal
+sds run -c sds.toml   # second terminal; demo config, admin API on 127.0.0.1:19900
+./traffic.sh          # third terminal
 ```
 
 ## How it compares

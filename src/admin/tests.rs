@@ -140,3 +140,73 @@ async fn event_stream_emits_an_initial_status_document() {
     assert!(text.contains("status"), "unexpected SSE payload: {text}");
     assert!(text.contains("\"groups\""), "unexpected SSE payload: {text}");
 }
+
+#[tokio::test]
+async fn status_reports_the_configured_defaults() {
+    let mut state = state(true);
+    let mut config = Config::default();
+    config.defaults.idle_timeout = Duration::from_secs(42 * 60);
+    Arc::get_mut(&mut state).unwrap().config = Arc::new(config);
+    let response = request(router(state), Method::GET, "/api/v1/status", None).await;
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let mut status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status["defaults"]["idle_timeout"], "42m");
+    assert_eq!(status["groups"][0]["settings"]["idle_timeout"], "15m");
+
+    // An older daemon does not send them; the CLI must not report its own instead.
+    status.as_object_mut().unwrap().remove("defaults");
+    let parsed: super::api::StatusResponse = serde_json::from_value(status).unwrap();
+    assert_eq!(parsed.defaults, None);
+}
+
+/// Every field the API sends is described in openapi.json and every described field is sent.
+#[test]
+fn openapi_schemas_match_the_serialized_types() {
+    use std::collections::BTreeSet;
+
+    use serde_json::{Value, to_value};
+
+    fn keys(object: &Value) -> BTreeSet<String> {
+        object.as_object().unwrap().keys().cloned().collect()
+    }
+    /// `minimal` has every optional value unset: what it still contains is `required`.
+    fn check(name: &str, schema: &Value, full: &Value, minimal: &Value) {
+        assert_eq!(keys(&schema["properties"]), keys(full), "properties of {name}");
+        let required: BTreeSet<String> = serde_json::from_value(schema["required"].clone()).unwrap();
+        assert_eq!(required, keys(minimal), "required fields of {name}");
+    }
+
+    let spec: Value = serde_json::from_str(include_str!("assets/openapi.json")).unwrap();
+    let schemas = &spec["components"]["schemas"];
+    let minimal = test_support::snapshot("shop", crate::controller::StateKind::Running);
+    let mut full = minimal.clone();
+    let usage = crate::controller::Usage { cpu_millicores: 1, memory_bytes: 1, net_bytes_per_sec: Some(1) };
+    full.members[0].usage = Some(usage);
+    full.settings.proxy = Some(crate::config::ProxySettings {
+        listen: "127.0.0.1:8080".parse().unwrap(),
+        upstream: "127.0.0.1:18080".into(),
+        mode: crate::config::ProxyMode::Http,
+    });
+    let (full, minimal) = (to_value(full).unwrap(), to_value(minimal).unwrap());
+
+    let status = to_value(super::api::StatusResponse {
+        version: "test".into(),
+        now_ms: 1,
+        uptime_ms: 1,
+        docker: "mock://docker".into(),
+        last_discovery_ms: 1,
+        warnings: Vec::new(),
+        defaults: Some(GroupSettings::default()),
+        groups: Vec::new(),
+        events: Vec::new(),
+    })
+    .unwrap();
+    check("Status", &schemas["Status"], &status, &status);
+    check("Group", &schemas["Group"], &full, &minimal);
+    check("Member", &schemas["Member"], &full["members"][0], &minimal["members"][0]);
+    check("Settings", &schemas["Settings"], &full["settings"], &minimal["settings"]);
+    let proxy = &full["settings"]["proxy"];
+    check("Settings.proxy", &schemas["Settings"]["properties"]["proxy"], proxy, proxy);
+    let usage = &full["members"][0]["usage"];
+    check("Usage", &schemas["Usage"], usage, usage);
+}
