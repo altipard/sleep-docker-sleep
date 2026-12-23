@@ -26,7 +26,7 @@ They also accept:
 |---|---|---|
 | `sds status` | `--json`, `--events` | Table of groups: state, members, requests, last request, sleeps in, idle timeout, notes (`busy: <container>: <load>`, warnings and `last_error`). A busy group has no `sleeps in`. `--json` prints the full snapshot; `--events` adds the last 30 events. |
 | `sds wake <group>` | `--wait` | Starts the group. `--wait` blocks until it is ready or until the group's `hold_timeout` (default 60 s); then it prints `error: 504 Gateway Timeout: timeout` although the start may still succeed (ground rule 3). |
-| `sds sleep <group>` | | Stops the group now; the next request through the proxy wakes it. |
+| `sds sleep <group>` | | Stops the group now; the next request through the proxy wakes it. Ignored with a warning event while the group starts or while requests wait for it to wake; `sds hold` always applies. |
 | `sds hold <group>` | | Stops the group and blocks wakes until `sds release`. No TTL option; the hold lives in the daemon's memory and ends with `sds release` or a restart of sds (ground rule 6). |
 | `sds release <group>` | | Lifts a hold; the next request wakes the group. |
 | `sds top` | `--demo` | Terminal dashboard (alias `sds attach`); a busy group shows the reason instead of the countdown. Needs an interactive terminal, so the user runs it. `--demo` plays simulated groups without Docker or a daemon. |

@@ -13,6 +13,10 @@
 //! Long operations (`docker start` + health probing, `docker stop`) run in a separate task
 //! so the actor keeps reacting to signals and container events meanwhile.
 //!
+//! Reconciliation inspects the containers in a separate task as well. Its result never
+//! overrides what a container event reported after the inspection began, and a start or stop
+//! discards an inspection in flight; in both cases the actor inspects again.
+//!
 //! While the group runs, its resource usage is measured every [`MEASURE_INTERVAL`], also in a
 //! separate task. A measurement belongs to one uninterrupted run of the containers: every
 //! state change drops it, so its values never leak into the next run.
@@ -42,8 +46,8 @@ use crate::config::GroupSettings;
 use crate::docker::{Backend, BackendError, ContainerEvent, EventAction, GroupSpec, HealthState, MemberSpec};
 
 const PROBE_INTERVAL: Duration = Duration::from_millis(500);
-/// Upper bound for one `inspect` during reconciliation so a hanging daemon cannot block
-/// the actor loop.
+/// Upper bound for one `inspect` during reconciliation, so a hanging daemon does not end it
+/// for good.
 const INSPECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Extra time granted to a running `docker stop` when the actor is shut down.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -87,11 +91,29 @@ enum Transition {
     StopFailed(String),
 }
 
+/// The newest command that could not be carried out right away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wanted {
+    Awake,
+    Asleep,
+}
+
+/// Running and health of a container, or why that is unknown.
+type Seen = Result<(bool, HealthState), String>;
+
+/// What Docker says about the containers of a group, by container id.
+struct Inspection {
+    started: Instant,
+    seen: Vec<(String, Seen)>,
+}
+
 #[derive(Debug, Clone)]
 struct MemberStatus {
     spec: MemberSpec,
     running: bool,
     health: HealthState,
+    /// Last container event; an inspection that began earlier is outdated.
+    event_at: Option<Instant>,
     /// Last counters, the baseline for the next measurement.
     sample: Option<Sample>,
     usage: Option<Usage>,
@@ -125,7 +147,7 @@ pub(super) struct GroupActor {
     sleeps: u64,
     last_error: Option<String>,
     /// Monotonic ms of the last failed start; the retry pause is anchored here and survives
-    /// a cleanup stop (`Failed` → `Stopping` → `Stopped`).
+    /// a cleanup stop (`Failed` → `Stopping` → `Stopped`). Cleared by the next attempt.
     failed_at_mono_ms: Option<u64>,
     /// Monotonic ms since the group has been "asleep but with members running" (after a
     /// failed/partial start, an external start or a failed stop). Cleanup waits
@@ -134,11 +156,21 @@ pub(super) struct GroupActor {
     partial_since_mono_ms: Option<u64>,
     /// After a failed `docker stop`, no automatic stop before this monotonic ms.
     stop_backoff_until_mono_ms: Option<u64>,
-    pending_wake: bool,
+    /// Decided once the stop or the inspection in flight is done. The newest command replaces
+    /// it, but a sleep never replaces a wake that requests wait for. Every state change clears
+    /// it: it was about the state before.
+    wanted: Option<Wanted>,
     /// On hold: wakes are ignored until released. Owned by the registry, which passes it
     /// to a respawned actor so a group recreated by Compose stays on hold.
     held: bool,
     transition: Option<JoinHandle<Transition>>,
+    /// A failed start or stop. The group stays `Starting` or `Stopping` until the containers
+    /// were inspected, so nobody sees or acts on a guess.
+    failure: Option<Transition>,
+    /// The inspection in flight; at most one, and never during a transition.
+    inspection: Option<JoinHandle<Inspection>>,
+    /// Inspect as soon as neither a transition nor an inspection is in flight.
+    inspection_due: bool,
     /// The measurement in flight; at most one.
     measurement: Option<JoinHandle<Vec<Reading>>>,
     /// Monotonic ms of the last measurement started in this run of the containers.
@@ -172,7 +204,14 @@ pub(super) fn spawn(
         .members
         .iter()
         .cloned()
-        .map(|spec| MemberStatus { spec, running: false, health: HealthState::None, sample: None, usage: None })
+        .map(|spec| MemberStatus {
+            spec,
+            running: false,
+            health: HealthState::None,
+            event_at: None,
+            sample: None,
+            usage: None,
+        })
         .collect();
     let mut actor = GroupActor {
         spec,
@@ -197,9 +236,12 @@ pub(super) fn spawn(
         failed_at_mono_ms: None,
         partial_since_mono_ms: None,
         stop_backoff_until_mono_ms: None,
-        pending_wake: false,
+        wanted: None,
         held,
         transition: None,
+        failure: None,
+        inspection: None,
+        inspection_due: false,
         measurement: None,
         measure_started_mono_ms: None,
         baseline_started_mono_ms: None,
@@ -217,10 +259,16 @@ pub(super) fn spawn(
 
 impl GroupActor {
     async fn run(mut self) {
-        self.reconcile().await;
-        self.publish();
         let signals = Arc::clone(&self.signals);
         let cancel = self.cancel.clone();
+        // The only inspection the loop waits for: there is no last known state yet, so a sleep
+        // or hold would find nothing to stop and a wake would start a running group.
+        let first = inspect(Arc::clone(&self.backend), self.member_specs());
+        let Some(first) = cancel.run_until_cancelled(first).await else {
+            return;
+        };
+        self.on_inspected(Some(first));
+        self.publish();
         let mut tick = tokio::time::interval(self.timing.tick);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut ticks: u32 = 0;
@@ -246,7 +294,7 @@ impl GroupActor {
                 changed = self.spec_rx.changed() => match changed {
                     Ok(()) => {
                         let spec = self.spec_rx.borrow_and_update().clone();
-                        self.on_update(spec).await;
+                        self.on_update(spec);
                     }
                     // The registry dropped us without cancelling: treat it as shutdown.
                     Err(_) => break,
@@ -256,7 +304,7 @@ impl GroupActor {
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         // A restart may be among the lost events: its counters start over.
                         self.reset_measurement();
-                        self.reconcile().await;
+                        self.request_inspection();
                     }
                     Err(broadcast::error::RecvError::Closed) => {
                         // No more events: periodic reconciliation is the only observation left.
@@ -267,9 +315,16 @@ impl GroupActor {
                 result = join_task(&mut self.transition), if self.transition.is_some() => {
                     self.transition = None;
                     match result {
-                        Ok(t) => self.on_transition(t).await,
-                        Err(e) => self.on_transition(Transition::StartFailed(format!("internal task failed: {e}"))).await,
+                        Ok(t) => self.on_transition(t),
+                        Err(e) => self.on_transition(Transition::StartFailed(format!("internal task failed: {e}"))),
                     }
+                }
+                result = join_task(&mut self.inspection), if self.inspection.is_some() => {
+                    self.inspection = None;
+                    if let Err(e) = &result {
+                        tracing::warn!(group = %self.spec.name, "inspection task failed: {e}");
+                    }
+                    self.on_inspected(result.ok());
                 }
                 result = join_task(&mut self.measurement), if self.measurement.is_some() => {
                     self.measurement = None;
@@ -279,11 +334,15 @@ impl GroupActor {
                     ticks = ticks.wrapping_add(1);
                     self.check_idle();
                     self.begin_measurement();
-                    if ticks.is_multiple_of(self.timing.reconcile_every_ticks) && self.transition.is_none() {
-                        self.reconcile().await;
+                    if ticks.is_multiple_of(self.timing.reconcile_every_ticks)
+                        && self.transition.is_none()
+                        && self.inspection.is_none()
+                    {
+                        self.inspection_due = true;
                     }
                 }
             }
+            self.begin_inspection();
             self.publish();
         }
         self.finish().await;
@@ -292,6 +351,7 @@ impl GroupActor {
     /// Let a running `docker stop` finish; abandon a start (its containers stay as they are).
     async fn finish(mut self) {
         self.reset_measurement();
+        self.discard_inspection();
         let Some(task) = self.transition.take() else {
             return;
         };
@@ -322,20 +382,28 @@ impl GroupActor {
                     _ => self.begin_start(),
                 }
             }
-            StateKind::Stopping => self.pending_wake = true,
+            StateKind::Stopping => self.wanted = Some(Wanted::Awake),
+            // The start has failed already; traffic would run into the retry pause.
+            StateKind::Starting if force && self.failure.is_some() => self.wanted = Some(Wanted::Awake),
             StateKind::Starting | StateKind::Running => {}
         }
     }
 
     fn on_sleep(&mut self, manual: bool) {
+        if self.wanted == Some(Wanted::Awake) && self.activity.waiters() > 0 {
+            self.emit(EventKind::Warning, "sleep requested while requests wait for the group; ignored");
+            return;
+        }
         match self.state {
             StateKind::Running => self.begin_stop(manual),
             // A failed or partial start may have left members running: a sleep cleans up.
             StateKind::Stopped | StateKind::Failed if self.any_running() => self.begin_stop(manual),
+            // The inspection in flight shows what there is to stop.
+            _ if self.inspection.is_some() => self.wanted = Some(Wanted::Asleep),
             StateKind::Starting => {
                 self.emit(EventKind::Warning, "sleep requested while starting; ignored");
             }
-            StateKind::Stopped | StateKind::Stopping | StateKind::Failed => {}
+            StateKind::Stopped | StateKind::Stopping | StateKind::Failed => self.wanted = None,
         }
     }
 
@@ -344,19 +412,20 @@ impl GroupActor {
             return;
         }
         self.held = held;
+        self.wanted = None;
         if !held {
             self.emit(EventKind::Released, "released: the next request wakes the group");
             return;
         }
-        self.pending_wake = false;
         self.emit(EventKind::Held, "on hold: requests no longer wake the group");
-        // A start in progress is stopped as soon as it has finished (see `on_transition`).
+        // A start in progress is stopped as soon as it has finished (see `on_transition` and
+        // `on_inspected`).
         if self.state != StateKind::Starting {
             self.on_sleep(true);
         }
     }
 
-    async fn on_update(&mut self, spec: GroupSpec) {
+    fn on_update(&mut self, spec: GroupSpec) {
         let members_changed = spec.members != self.spec.members;
         if members_changed || spec.settings != self.spec.settings {
             self.reset_measurement();
@@ -379,10 +448,11 @@ impl GroupActor {
                 MemberStatus {
                     spec: m,
                     // A member we have not seen yet (container recreated by Compose) is
-                    // assumed to share the group's state until `reconcile` confirms it, so
+                    // assumed to share the group's state until an inspection confirms it, so
                     // a daemon that is unreachable right now does not flap a Running group.
                     running: known.map_or(self.state == StateKind::Running, |k| k.running),
                     health: known.map(|k| k.health).unwrap_or_default(),
+                    event_at: known.and_then(|k| k.event_at),
                     sample: None,
                     usage: None,
                 }
@@ -390,7 +460,7 @@ impl GroupActor {
             .collect();
         // During a transition the result handler notices the changed member list itself.
         if self.transition.is_none() {
-            self.reconcile().await;
+            self.request_inspection();
         }
     }
 
@@ -400,7 +470,8 @@ impl GroupActor {
         // Count the attempt first: waiters resolve on `wakes_total > before`, also when the
         // attempt fails right here.
         self.wakes += 1;
-        self.pending_wake = false;
+        self.failed_at_mono_ms = None;
+        self.discard_inspection();
         if self.members.is_empty() {
             self.last_error = Some("no containers in this group".into());
             self.set_state(StateKind::Failed);
@@ -410,7 +481,7 @@ impl GroupActor {
         self.set_state(StateKind::Starting);
         self.emit(EventKind::Waking, format!("starting {} container(s)", self.members.len()));
         let backend = Arc::clone(&self.backend);
-        let members: Vec<MemberSpec> = self.members.iter().map(|m| m.spec.clone()).collect();
+        let members = self.member_specs();
         let settings = self.spec.settings.clone();
         let http = self.http.clone();
         self.transition = Some(tokio::spawn(start_group(backend, members, settings, http)));
@@ -418,6 +489,7 @@ impl GroupActor {
 
     fn begin_stop(&mut self, manual: bool) {
         self.sleeps += 1;
+        self.discard_inspection();
         self.partial_since_mono_ms = None;
         let why = if self.held {
             "put on hold".to_owned()
@@ -431,12 +503,12 @@ impl GroupActor {
         self.set_state(StateKind::Stopping);
         self.emit(EventKind::Sleeping, format!("stopping {} container(s): {why}", self.members.len()));
         let backend = Arc::clone(&self.backend);
-        let members: Vec<MemberSpec> = self.members.iter().map(|m| m.spec.clone()).collect();
+        let members = self.member_specs();
         let timeout = self.spec.settings.stop_timeout;
         self.transition = Some(tokio::spawn(stop_group(backend, members, timeout)));
     }
 
-    async fn on_transition(&mut self, t: Transition) {
+    fn on_transition(&mut self, t: Transition) {
         match t {
             Transition::Started(ids) => {
                 for m in &mut self.members {
@@ -462,17 +534,6 @@ impl GroupActor {
                     self.begin_start();
                 }
             }
-            Transition::StartFailed(reason) => {
-                self.last_error = Some(reason.clone());
-                self.failed_at_mono_ms = Some(mono_ms());
-                self.set_state(StateKind::Failed);
-                self.emit(EventKind::StartFailed, format!("wake-up failed: {reason}"));
-                // Learn which members did come up so the idle check can stop them later.
-                // Only the member flags: "running but never became healthy" must stay
-                // Failed, so `refresh_members` does not settle.
-                self.refresh_members().await;
-                self.partial_since_mono_ms = self.any_running().then(mono_ms);
-            }
             Transition::Stopped(ids) => {
                 self.stop_backoff_until_mono_ms = None;
                 self.last_error = None;
@@ -482,45 +543,41 @@ impl GroupActor {
                         m.health = HealthState::None;
                     }
                 }
+                let wanted = self.wanted;
                 self.set_state(StateKind::Stopped);
                 self.emit(EventKind::Stopped, "asleep");
                 if self.members.iter().any(|m| !ids.contains(&m.spec.id)) {
-                    // Members changed while stopping: look at the ones we did not touch.
-                    self.reconcile().await;
-                }
-                if self.pending_wake {
-                    if self.state == StateKind::Stopped {
-                        self.emit(EventKind::Waking, "request arrived while stopping; waking again");
-                        self.begin_start();
-                    } else {
-                        self.pending_wake = false;
-                    }
+                    // Members changed while stopping: look at the ones we did not touch. A
+                    // pending wake waits for that, they may be running.
+                    self.wanted = wanted;
+                    self.request_inspection();
+                } else {
+                    self.carry_out(wanted);
                 }
             }
-            Transition::StopFailed(reason) => {
-                self.last_error = Some(reason.clone());
-                self.set_state(StateKind::Stopped);
-                self.emit(EventKind::StopFailed, format!("stop failed: {reason}"));
-                // Containers are in an unknown mix; look before deciding anything. The next
-                // automatic stop waits a full idle_timeout (backoff, not a hot loop).
-                let backoff = u64::try_from(self.spec.settings.idle_timeout.as_millis()).unwrap_or(u64::MAX);
-                self.stop_backoff_until_mono_ms = Some(mono_ms().saturating_add(backoff));
-                self.reconcile().await;
-                self.partial_since_mono_ms = self.any_running().then(mono_ms);
-                if self.pending_wake {
-                    // Only start if the reconcile did not already find the group running.
-                    if self.state == StateKind::Stopped {
-                        self.begin_start();
-                    } else {
-                        self.pending_wake = false;
-                    }
-                }
+            Transition::StartFailed(_) | Transition::StopFailed(_) => {
+                self.failure = Some(t);
+                self.request_inspection();
             }
         }
     }
 
+    /// Carry out a command that had to wait for a stop or an inspection.
+    fn carry_out(&mut self, wanted: Option<Wanted>) {
+        match wanted {
+            Some(Wanted::Awake) => {
+                if self.state == StateKind::Stopped {
+                    self.emit(EventKind::Waking, "request arrived while stopping; waking again");
+                }
+                self.on_wake(true);
+            }
+            Some(Wanted::Asleep) => self.on_sleep(true),
+            None => {}
+        }
+    }
+
     fn check_idle(&mut self) {
-        if self.transition.is_some() || self.activity.inflight() > 0 {
+        if self.transition.is_some() || self.activity.inflight() > 0 || self.wanted == Some(Wanted::Awake) {
             return;
         }
         let limit = u64::try_from(self.spec.settings.idle_timeout.as_millis()).unwrap_or(u64::MAX);
@@ -577,7 +634,7 @@ impl GroupActor {
             return;
         }
         self.measure_started_mono_ms = Some(now);
-        let members: Vec<MemberSpec> = self.members.iter().map(|m| m.spec.clone()).collect();
+        let members = self.member_specs();
         self.measurement = Some(tokio::spawn(measure(Arc::clone(&self.backend), members, self.timing.stats_timeout)));
     }
 
@@ -668,6 +725,7 @@ impl GroupActor {
             EventAction::Health(h) => member.health = h,
             EventAction::Create | EventAction::Destroy | EventAction::Rename | EventAction::Other(_) => return,
         }
+        member.event_at = Some(Instant::now());
         let name = member.spec.name.clone();
         if !matches!(ev.action, EventAction::Health(_)) {
             // Restarted, possibly without an observed state change: its counters start over.
@@ -676,47 +734,102 @@ impl GroupActor {
         self.settle(&format!("container `{name}`"));
     }
 
-    /// Inspect every member (in parallel, each bounded by [`INSPECT_TIMEOUT`]) and align the
-    /// state with reality: missed events, restarts, containers recreated by Compose.
-    ///
-    /// Only `NotFound` means "not running". Any other error (daemon unreachable, timeout)
-    /// keeps the previous knowledge; a Docker API blip must not put a busy group to sleep.
-    async fn reconcile(&mut self) {
-        self.refresh_members().await;
-        self.settle("reconciliation");
+    fn member_specs(&self) -> Vec<MemberSpec> {
+        self.members.iter().map(|m| m.spec.clone()).collect()
     }
 
-    /// The inspect half of [`reconcile`](Self::reconcile): update member flags only.
-    async fn refresh_members(&mut self) {
-        let lookups = self.members.iter().map(|m| {
-            let backend = Arc::clone(&self.backend);
-            let id = m.spec.id.clone();
-            async move { tokio::time::timeout(INSPECT_TIMEOUT, backend.inspect(&id)).await }
-        });
-        let results = futures_util::future::join_all(lookups).await;
-        for (m, result) in self.members.iter_mut().zip(results) {
-            match result {
-                Ok(Ok(info)) => {
-                    m.running = info.running;
-                    m.health = info.health;
+    /// Have the containers inspected after now; an inspection in flight may have missed what
+    /// this call is about. One that a failure waits for goes on nevertheless, so that
+    /// `Starting` and `Stopping` end within [`INSPECT_TIMEOUT`].
+    fn request_inspection(&mut self) {
+        if self.failure.is_none() {
+            self.discard_inspection();
+        }
+        self.inspection_due = true;
+    }
+
+    /// Drop an inspection in flight and make up for it later.
+    fn discard_inspection(&mut self) {
+        if let Some(task) = self.inspection.take() {
+            task.abort();
+            self.inspection_due = true;
+        }
+    }
+
+    fn begin_inspection(&mut self) {
+        if !self.inspection_due || self.transition.is_some() || self.inspection.is_some() {
+            return;
+        }
+        self.inspection_due = false;
+        self.inspection = Some(tokio::spawn(inspect(Arc::clone(&self.backend), self.member_specs())));
+    }
+
+    /// Align the state with reality: missed events, restarts, containers recreated by Compose.
+    /// After a failed start or stop this is also where the failure takes effect. `None` if
+    /// the inspection itself failed.
+    fn on_inspected(&mut self, inspection: Option<Inspection>) {
+        let mut wanted = self.wanted;
+        let failure = self.failure.take();
+        match &failure {
+            Some(Transition::StartFailed(reason)) => {
+                self.last_error = Some(reason.clone());
+                self.failed_at_mono_ms = Some(mono_ms());
+                self.set_state(StateKind::Failed);
+                self.emit(EventKind::StartFailed, format!("wake-up failed: {reason}"));
+                if self.held {
+                    // Put on hold while starting.
+                    wanted = Some(Wanted::Asleep);
                 }
-                Ok(Err(BackendError::NotFound(_))) => {
-                    m.running = false;
-                    m.health = HealthState::None;
+            }
+            Some(Transition::StopFailed(reason)) => {
+                self.last_error = Some(reason.clone());
+                self.set_state(StateKind::Stopped);
+                self.emit(EventKind::StopFailed, format!("stop failed: {reason}"));
+                // The next automatic stop waits a full idle_timeout (backoff, not a hot loop).
+                let backoff = u64::try_from(self.spec.settings.idle_timeout.as_millis()).unwrap_or(u64::MAX);
+                self.stop_backoff_until_mono_ms = Some(mono_ms().saturating_add(backoff));
+            }
+            Some(Transition::Started(_) | Transition::Stopped(_)) | None => {}
+        }
+        if let Some(inspection) = inspection {
+            self.apply_inspection(inspection);
+        }
+        // Leaves `Failed` alone: "running but never became healthy" must stay Failed.
+        self.settle("reconciliation");
+        if failure.is_some() {
+            // Members left running are stopped by the idle check later.
+            self.partial_since_mono_ms = self.any_running().then(mono_ms);
+        }
+        if failure.is_some() && self.inspection_due {
+            // Something changed during this inspection; the next one decides.
+            self.wanted = wanted;
+        } else {
+            self.wanted = None;
+            self.carry_out(wanted);
+        }
+    }
+
+    /// Update the member flags only. A member without a current answer keeps its flags and is
+    /// inspected again; one whose `inspect` failed keeps them until the next reconciliation.
+    fn apply_inspection(&mut self, Inspection { started, seen }: Inspection) {
+        for m in &mut self.members {
+            let current = m.event_at.is_none_or(|at| at < started);
+            match seen.iter().find(|(id, _)| current && *id == m.spec.id) {
+                Some((_, Ok((running, health)))) => {
+                    m.running = *running;
+                    m.health = *health;
                 }
-                Ok(Err(e)) => {
+                Some((_, Err(e))) => {
                     tracing::warn!(group = %self.spec.name, container = %m.spec.name, "inspect failed, keeping last known state: {e}");
                 }
-                Err(_) => {
-                    tracing::warn!(group = %self.spec.name, container = %m.spec.name, "inspect timed out, keeping last known state");
-                }
+                None => self.inspection_due = true,
             }
         }
     }
 
     /// Derive the group state from what the members do, unless a transition is in flight.
     fn settle(&mut self, source: &str) {
-        if self.transition.is_some() {
+        if self.transition.is_some() || self.failure.is_some() {
             return;
         }
         match (self.state, self.all_running()) {
@@ -752,6 +865,7 @@ impl GroupActor {
     fn set_state(&mut self, state: StateKind) {
         if self.state != state {
             self.reset_measurement();
+            self.wanted = None;
             self.state = state;
             self.state_since_ms = epoch_ms();
             self.state_since_mono_ms = mono_ms();
@@ -825,6 +939,27 @@ async fn join_task<T>(task: &mut Option<JoinHandle<T>>) -> Result<T, tokio::task
     }
 }
 
+/// Inspect every member, in parallel and each bounded by [`INSPECT_TIMEOUT`].
+///
+/// Only `NotFound` means "not running". Any other error (daemon unreachable, timeout) keeps
+/// the previous knowledge; a Docker API blip must not put a busy group to sleep.
+async fn inspect(backend: Arc<dyn Backend>, members: Vec<MemberSpec>) -> Inspection {
+    let started = Instant::now();
+    let lookups = members.into_iter().map(|m| {
+        let backend = Arc::clone(&backend);
+        async move {
+            let seen = match tokio::time::timeout(INSPECT_TIMEOUT, backend.inspect(&m.id)).await {
+                Ok(Ok(info)) => Ok((info.running, info.health)),
+                Ok(Err(BackendError::NotFound(_))) => Ok((false, HealthState::None)),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("timed out".to_owned()),
+            };
+            (m.id, seen)
+        }
+    });
+    Inspection { started, seen: futures_util::future::join_all(lookups).await }
+}
+
 async fn start_group(
     backend: Arc<dyn Backend>,
     members: Vec<MemberSpec>,
@@ -895,9 +1030,11 @@ async fn stop_group(backend: Arc<dyn Backend>, members: Vec<MemberSpec>, timeout
 pub(super) mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
     use futures_util::StreamExt;
+    use tokio::sync::Semaphore;
 
     use super::*;
     use crate::controller::WakeOutcome;
@@ -914,6 +1051,11 @@ pub(super) mod tests {
         pub hang_start: bool,
         pub hang_stop: bool,
         pub hang_inspect: bool,
+        /// While set, `inspect` reads the container but answers only with a permit.
+        inspect_gate: Gate,
+        inspect_calls: AtomicUsize,
+        /// While set, `stop` waits for a permit.
+        stop_gate: Gate,
         pub start_calls: Mutex<Vec<String>>,
         pub stop_calls: Mutex<Vec<String>>,
         pub events: Mutex<Option<broadcast::Sender<ContainerEvent>>>,
@@ -922,6 +1064,22 @@ pub(super) mod tests {
         pub fail_stats: Mutex<Option<String>>,
         pub hang_stats: bool,
         pub stats_calls: Mutex<Vec<String>>,
+    }
+
+    type Gate = Mutex<Option<Arc<Semaphore>>>;
+
+    /// Close `gate` for the calls from now on; the returned semaphore lets them pass.
+    fn close(gate: &Gate) -> Arc<Semaphore> {
+        let semaphore = Arc::new(Semaphore::new(0));
+        *gate.lock().unwrap() = Some(Arc::clone(&semaphore));
+        semaphore
+    }
+
+    async fn pass(gate: &Gate) {
+        let semaphore = gate.lock().unwrap().clone();
+        if let Some(semaphore) = semaphore {
+            semaphore.acquire().await.unwrap().forget();
+        }
     }
 
     #[derive(Default)]
@@ -1000,7 +1158,10 @@ pub(super) mod tests {
             if let Some(msg) = self.fail_inspect.lock().unwrap().clone() {
                 return Err(BackendError::Unreachable(msg));
             }
-            self.containers.lock().unwrap().get(id).cloned().ok_or_else(|| BackendError::NotFound(id.into()))
+            let info = self.containers.lock().unwrap().get(id).cloned();
+            self.inspect_calls.fetch_add(1, Ordering::SeqCst);
+            pass(&self.inspect_gate).await;
+            info.ok_or_else(|| BackendError::NotFound(id.into()))
         }
         async fn stats(&self, id: &str) -> Result<ContainerStats, BackendError> {
             self.stats_calls.lock().unwrap().push(id.to_owned());
@@ -1031,6 +1192,7 @@ pub(super) mod tests {
             if self.hang_stop {
                 std::future::pending().await
             }
+            pass(&self.stop_gate).await;
             if let Some(msg) = self.fail_stop.lock().unwrap().clone() {
                 return Err(BackendError::Other(msg));
             }
@@ -1101,14 +1263,17 @@ pub(super) mod tests {
             .clone()
     }
 
-    fn setup(
-        backend: Arc<MockBackend>,
-        spec: GroupSpec,
-    ) -> (ActorLink, Arc<EventBus>, broadcast::Sender<ContainerEvent>) {
+    type TestActor = (ActorLink, Arc<EventBus>, broadcast::Sender<ContainerEvent>);
+
+    fn setup(backend: Arc<MockBackend>, spec: GroupSpec) -> TestActor {
+        setup_with(backend, spec, FAST_TIMING)
+    }
+
+    fn setup_with(backend: Arc<MockBackend>, spec: GroupSpec, timing: Timing) -> TestActor {
         let bus = Arc::new(EventBus::new(50));
         let (ev_tx, ev_rx) = broadcast::channel(16);
         let backend: Arc<dyn Backend> = backend;
-        let link = spawn(spec, backend, Arc::clone(&bus), ev_rx, reqwest::Client::new(), FAST_TIMING, false);
+        let link = spawn(spec, backend, Arc::clone(&bus), ev_rx, reqwest::Client::new(), timing, false);
         (link, bus, ev_tx)
     }
 
@@ -1720,5 +1885,488 @@ pub(super) mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(readings.len(), 2);
         assert!(readings.iter().all(|(_, r)| r.as_ref().is_err_and(|e| e.contains("timed out"))));
+    }
+
+    /// Inspections only when something asks for one, never periodically.
+    const NO_PERIODIC: Timing = Timing { reconcile_every_ticks: u32::MAX, ..FAST_TIMING };
+
+    fn awake_settings() -> GroupSettings {
+        GroupSettings { idle_timeout: Duration::from_secs(60), ..fast_settings() }
+    }
+
+    async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !done() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect(what);
+    }
+
+    /// Let the next inspection hang and wait until it has begun; later ones answer again.
+    async fn hang_one_inspection(backend: &MockBackend) -> Arc<Semaphore> {
+        let gate = close(&backend.inspect_gate);
+        let before = backend.inspect_calls.load(Ordering::SeqCst);
+        eventually("no inspection", || backend.inspect_calls.load(Ordering::SeqCst) > before).await;
+        *backend.inspect_gate.lock().unwrap() = None;
+        gate
+    }
+
+    /// Lose events, which makes the actor inspect.
+    fn lose_events(ev: &broadcast::Sender<ContainerEvent>) {
+        for _ in 0..40 {
+            ev.send(ContainerEvent { id: "id-other".into(), name: None, action: EventAction::Start }).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn hanging_inspection_blocks_neither_sleep_nor_wake_nor_hold_nor_shutdown() {
+        let backend = MockBackend::with(&["app"], true);
+        let (link, _bus, _ev) = setup(Arc::clone(&backend), spec(&["app"], awake_settings()));
+        let handle = &link.handle;
+        wait_state(handle, StateKind::Running).await;
+        // Well below INSPECT_TIMEOUT, above start_grace plus one PROBE_INTERVAL.
+        let soon = Duration::from_secs(2);
+
+        let _gate = hang_one_inspection(&backend).await;
+        handle.request_sleep();
+        tokio::time::timeout(soon, wait_state(handle, StateKind::Stopped)).await.expect("sleep was blocked");
+
+        let _gate = hang_one_inspection(&backend).await;
+        let woken = tokio::time::timeout(soon, handle.ensure_ready()).await.expect("wake was blocked");
+        assert_eq!(woken, WakeOutcome::Ready);
+
+        let _gate = hang_one_inspection(&backend).await;
+        handle.hold();
+        let snap = tokio::time::timeout(soon, wait_state(handle, StateKind::Stopped)).await.expect("hold was blocked");
+        assert!(snap.held);
+
+        // Several periods later there is still only the one that hangs.
+        let gate = close(&backend.inspect_gate);
+        let before = backend.inspect_calls.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        assert_eq!(backend.inspect_calls.load(Ordering::SeqCst), before + 1);
+        *backend.inspect_gate.lock().unwrap() = None;
+        link.cancel.cancel();
+        tokio::time::timeout(soon, link.task).await.expect("shutdown was blocked").unwrap();
+        eventually("inspection outlived the actor", || Arc::strong_count(&gate) == 1).await;
+    }
+
+    #[tokio::test]
+    async fn inspection_older_than_an_event_is_dropped_and_repeated() {
+        let backend = MockBackend::with(&["app"], true);
+        let (link, bus, ev) = setup_with(Arc::clone(&backend), spec(&["app"], awake_settings()), NO_PERIODIC);
+        let handle = &link.handle;
+        wait_state(handle, StateKind::Running).await;
+        lose_events(&ev);
+        // It has read "running" but not answered yet when the container dies.
+        let gate = hang_one_inspection(&backend).await;
+        backend.set_running("app", false);
+        ev.send(ContainerEvent { id: "id-app".into(), name: None, action: EventAction::Die }).unwrap();
+        wait_state(handle, StateKind::Stopped).await;
+        let calls = backend.inspect_calls.load(Ordering::SeqCst);
+        gate.add_permits(1);
+        eventually("not inspected again", || backend.inspect_calls.load(Ordering::SeqCst) == calls + 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(handle.snapshot().state, StateKind::Stopped);
+        assert!(!handle.snapshot().members[0].running);
+        let awake = bus.recent().iter().filter(|e| e.message.contains("group is awake")).count();
+        assert_eq!(awake, 1, "only the first inspection found it running");
+    }
+
+    #[tokio::test]
+    async fn member_change_replaces_an_inspection_in_flight() {
+        let backend = MockBackend::with(&["app"], true);
+        backend.add("app-v2", false);
+        let (link, _bus, ev) = setup_with(Arc::clone(&backend), spec(&["app"], awake_settings()), NO_PERIODIC);
+        let handle = &link.handle;
+        wait_state(handle, StateKind::Running).await;
+        lose_events(&ev);
+        let _gate = hang_one_inspection(&backend).await;
+        link.spec_tx.send_replace(spec(&["app-v2"], awake_settings()));
+        let snap = tokio::time::timeout(Duration::from_secs(2), wait_state(handle, StateKind::Stopped)).await;
+        assert_eq!(snap.expect("new member was not inspected").members[0].name, "app-v2");
+    }
+
+    #[tokio::test]
+    async fn sleep_during_an_inspection_stops_what_it_finds() {
+        let backend = MockBackend::with(&["app"], false);
+        let (link, _bus, ev) = setup_with(Arc::clone(&backend), spec(&["app"], awake_settings()), NO_PERIODIC);
+        let handle = &link.handle;
+        eventually("no first inspection", || backend.inspect_calls.load(Ordering::SeqCst) == 1).await;
+        // Started from outside, and the event got lost.
+        backend.set_running("app", true);
+        lose_events(&ev);
+        let gate = hang_one_inspection(&backend).await;
+        handle.request_sleep();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(backend.stop_calls.lock().unwrap().is_empty());
+        gate.add_permits(1);
+        wait_snapshot(handle, "sleep was lost", |s| s.sleeps_total == 1 && s.state == StateKind::Stopped).await;
+        assert!(!backend.containers.lock().unwrap()["id-app"].running);
+    }
+
+    #[tokio::test]
+    async fn failed_stop_is_reported_after_a_look_that_does_not_block() {
+        let backend = MockBackend::with(&["app"], true);
+        let (link, _bus, ev) = setup_with(Arc::clone(&backend), spec(&["app"], awake_settings()), NO_PERIODIC);
+        let handle = &link.handle;
+        wait_state(handle, StateKind::Running).await;
+        *backend.fail_stop.lock().unwrap() = Some("no".into());
+        handle.request_sleep();
+        let gate = hang_one_inspection(&backend).await;
+        handle.hold();
+        let snap = tokio::time::timeout(Duration::from_secs(2), wait_snapshot(handle, "hold", |s| s.held)).await;
+        assert_eq!(snap.expect("hold was blocked").state, StateKind::Stopping);
+        // Dies after the look: the flags from the event win.
+        backend.set_running("app", false);
+        ev.send(ContainerEvent { id: "id-app".into(), name: None, action: EventAction::Die }).unwrap();
+        wait_snapshot(handle, "event was blocked", |s| !s.members[0].running).await;
+        gate.add_permits(1);
+        let snap = wait_snapshot(handle, "no verdict", |s| s.state != StateKind::Stopping).await;
+        assert_eq!((snap.state, snap.members[0].running), (StateKind::Stopped, false));
+        assert!(snap.last_error.is_some_and(|e| e.contains("no")));
+    }
+
+    #[tokio::test]
+    async fn wake_during_stop_does_not_start_a_replacement_that_runs() {
+        let backend = MockBackend::with(&["app"], true);
+        backend.add("app-v2", true);
+        let (link, _bus, _ev) = setup_with(Arc::clone(&backend), spec(&["app"], awake_settings()), NO_PERIODIC);
+        let handle = &link.handle;
+        wait_state(handle, StateKind::Running).await;
+        let gate = close(&backend.stop_gate);
+        handle.request_sleep();
+        wait_state(handle, StateKind::Stopping).await;
+        link.spec_tx.send_replace(spec(&["app-v2"], awake_settings()));
+        wait_snapshot(handle, "no update", |s| s.members[0].name == "app-v2").await;
+        handle.request_wake();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        gate.add_permits(1);
+        let snap = wait_state(handle, StateKind::Running).await;
+        assert_eq!(snap.wakes_total, 0);
+        assert!(backend.start_calls.lock().unwrap().is_empty());
+    }
+
+    /// Let `gate` pass everything, also calls that have not entered yet.
+    async fn open(gate: &Gate) {
+        if let Some(semaphore) = gate.lock().unwrap().take() {
+            semaphore.add_permits(100);
+        }
+        // Long enough for the actor to act on it.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    #[tokio::test]
+    async fn sleep_or_hold_does_not_outlive_an_external_start() {
+        for hold in [false, true] {
+            let backend = MockBackend::with(&["app"], false);
+            let (link, _bus, ev) = setup_with(Arc::clone(&backend), spec(&["app"], awake_settings()), NO_PERIODIC);
+            let handle = &link.handle;
+            eventually("no first inspection", || backend.inspect_calls.load(Ordering::SeqCst) == 1).await;
+            lose_events(&ev);
+            let gate = hang_one_inspection(&backend).await;
+            if hold {
+                handle.hold();
+                wait_snapshot(handle, "not held", |s| s.held).await;
+                handle.release();
+                wait_snapshot(handle, "not released", |s| !s.held).await;
+            } else {
+                handle.request_sleep();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            backend.set_running("app", true);
+            ev.send(ContainerEvent { id: "id-app".into(), name: None, action: EventAction::Start }).unwrap();
+            wait_state(handle, StateKind::Running).await;
+            assert_eq!(handle.ensure_ready().await, WakeOutcome::Ready);
+            gate.add_permits(1);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let snap = handle.snapshot();
+            assert_eq!((snap.state, snap.sleeps_total), (StateKind::Running, 0), "hold: {hold}");
+        }
+    }
+
+    /// Stop `app`, replace it by `members` meanwhile and ask for a wake. The stop still waits
+    /// at `stop_gate`, and the next inspection will wait at `inspect_gate`.
+    async fn wake_while_members_change_during_stop(backend: &Arc<MockBackend>, members: &[&str]) -> TestActor {
+        let actor = setup_with(Arc::clone(backend), spec(&["app"], awake_settings()), NO_PERIODIC);
+        let handle = &actor.0.handle;
+        wait_state(handle, StateKind::Running).await;
+        close(&backend.stop_gate);
+        handle.request_sleep();
+        wait_state(handle, StateKind::Stopping).await;
+        actor.0.spec_tx.send_replace(spec(members, awake_settings()));
+        wait_snapshot(handle, "no update", |s| s.members.iter().any(|m| m.name == "app-v2")).await;
+        handle.request_wake();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        close(&backend.inspect_gate);
+        actor
+    }
+
+    #[tokio::test]
+    async fn failed_stop_with_a_pending_wake_does_not_start_a_replacement_that_runs() {
+        let backend = MockBackend::with(&["app"], true);
+        backend.add("app-v2", true);
+        *backend.fail_stop.lock().unwrap() = Some("no".into());
+        let (link, _bus, _ev) = wake_while_members_change_during_stop(&backend, &["app-v2"]).await;
+        open(&backend.stop_gate).await;
+        open(&backend.inspect_gate).await;
+        let snap = wait_state(&link.handle, StateKind::Running).await;
+        assert_eq!(snap.wakes_total, 0);
+        assert!(backend.start_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sleep_after_a_pending_wake_wins() {
+        // While stopping, and while the replacement is inspected after the stop.
+        for stopped in [false, true] {
+            let backend = MockBackend::with(&["app"], true);
+            backend.add("app-v2", false);
+            let (link, _bus, _ev) = wake_while_members_change_during_stop(&backend, &["app-v2"]).await;
+            if stopped {
+                open(&backend.stop_gate).await;
+            }
+            link.handle.request_sleep();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            open(&backend.stop_gate).await;
+            open(&backend.inspect_gate).await;
+            let snap = link.handle.snapshot();
+            assert_eq!((snap.state, snap.wakes_total), (StateKind::Stopped, 0), "stopped: {stopped}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_wake_does_not_survive_a_later_stop() {
+        let backend = MockBackend::with(&["app"], true);
+        backend.add("app-v2", false);
+        let (link, _bus, ev) = wake_while_members_change_during_stop(&backend, &["app", "app-v2"]).await;
+        let handle = &link.handle;
+        open(&backend.stop_gate).await;
+        // Half of the group runs, so this sleep has something to stop right away.
+        backend.set_running("app-v2", true);
+        ev.send(ContainerEvent { id: "id-app-v2".into(), name: None, action: EventAction::Start }).unwrap();
+        wait_snapshot(handle, "event not seen", |s| s.members[1].running).await;
+        handle.request_sleep();
+        wait_snapshot(handle, "not stopped", |s| s.sleeps_total == 2).await;
+        open(&backend.inspect_gate).await;
+        let snap = handle.snapshot();
+        assert_eq!((snap.state, snap.wakes_total), (StateKind::Stopped, 0));
+    }
+
+    #[tokio::test]
+    async fn commands_during_the_look_after_a_failed_start_are_carried_out() {
+        for command in ["sleep", "hold", "wake"] {
+            let backend = MockBackend::with(&["app"], false);
+            let settings = GroupSettings {
+                health: crate::config::HealthSpec::Tcp("127.0.0.1:1".into()),
+                start_timeout: Duration::from_millis(100),
+                ..awake_settings()
+            };
+            let (link, _bus, _ev) = setup_with(Arc::clone(&backend), spec(&["app"], settings), NO_PERIODIC);
+            let handle = &link.handle;
+            eventually("no first inspection", || backend.inspect_calls.load(Ordering::SeqCst) == 1).await;
+            close(&backend.inspect_gate);
+            handle.request_wake();
+            // The health probe hangs until `start_timeout`, the look after it is the third.
+            eventually("no look", || backend.inspect_calls.load(Ordering::SeqCst) == 3).await;
+            match command {
+                "sleep" => handle.request_sleep(),
+                "hold" => handle.hold(),
+                _ => handle.force_wake(),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert_eq!(handle.snapshot().state, StateKind::Starting);
+            open(&backend.inspect_gate).await;
+            let snap = handle.snapshot();
+            if command == "wake" {
+                assert_eq!(snap.wakes_total, 2, "operator wake was lost");
+            } else {
+                assert_eq!((snap.state, snap.sleeps_total), (StateKind::Stopped, 1), "{command}");
+                assert!(!backend.containers.lock().unwrap()["id-app"].running);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_inspect_after_a_failing_stop() {
+        let backend = MockBackend::with(&["app"], true);
+        *backend.fail_stop.lock().unwrap() = Some("no".into());
+        let (link, _bus, _ev) = setup_with(Arc::clone(&backend), spec(&["app"], awake_settings()), NO_PERIODIC);
+        wait_state(&link.handle, StateKind::Running).await;
+        close(&backend.stop_gate);
+        link.handle.request_sleep();
+        wait_state(&link.handle, StateKind::Stopping).await;
+        close(&backend.inspect_gate);
+        link.cancel.cancel();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        open(&backend.stop_gate).await;
+        tokio::time::timeout(Duration::from_secs(1), link.task).await.expect("shutdown was blocked").unwrap();
+    }
+
+    fn spawn_waiter(link: &ActorLink) -> JoinHandle<WakeOutcome> {
+        let handle = Arc::clone(&link.handle);
+        tokio::spawn(async move { handle.ensure_ready_with(Some(crate::config::WakeMode::Hold)).await })
+    }
+
+    async fn outcome(waiter: JoinHandle<WakeOutcome>) -> WakeOutcome {
+        // Below `hold_timeout`, after which the waiter gives up by itself.
+        tokio::time::timeout(Duration::from_secs(3), waiter).await.expect("request left waiting").unwrap()
+    }
+
+    #[tokio::test]
+    async fn sleep_does_not_beat_a_wake_that_requests_wait_for() {
+        // While stopping, while the replacement is inspected after the stop, and then with a
+        // part of the group running.
+        for (phase, waiting) in [(0, true), (1, true), (2, true), (0, false)] {
+            let backend = MockBackend::with(&["app"], true);
+            backend.add("app-v2", false);
+            let (link, bus, ev) = wake_while_members_change_during_stop(&backend, &["app", "app-v2"]).await;
+            let handle = &link.handle;
+            let waiter = waiting.then(|| spawn_waiter(&link));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if phase > 0 {
+                open(&backend.stop_gate).await;
+            }
+            if phase > 1 {
+                backend.set_running("app-v2", true);
+                ev.send(ContainerEvent { id: "id-app-v2".into(), name: None, action: EventAction::Start }).unwrap();
+                wait_snapshot(handle, "event not seen", |s| s.members[1].running).await;
+            }
+            handle.request_sleep();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            open(&backend.stop_gate).await;
+            open(&backend.inspect_gate).await;
+            let ignored = bus.recent().iter().any(|e| e.message.contains("while requests wait"));
+            assert_eq!(ignored, waiting, "phase {phase}");
+            match waiter {
+                Some(waiter) => assert_eq!(outcome(waiter).await, WakeOutcome::Ready, "phase {phase}"),
+                None => assert_eq!((handle.snapshot().state, handle.snapshot().wakes_total), (StateKind::Stopped, 0)),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn hold_beats_a_wake_that_requests_wait_for() {
+        let backend = MockBackend::with(&["app"], true);
+        backend.add("app-v2", false);
+        let (link, _bus, _ev) = wake_while_members_change_during_stop(&backend, &["app-v2"]).await;
+        let waiter = spawn_waiter(&link);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        link.handle.hold();
+        assert_eq!(outcome(waiter).await, WakeOutcome::Held);
+        open(&backend.stop_gate).await;
+        open(&backend.inspect_gate).await;
+        assert_eq!(link.handle.snapshot().state, StateKind::Stopped);
+        assert!(backend.start_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn automatic_stop_waits_for_a_pending_wake() {
+        let backend = MockBackend::with(&["app"], true);
+        backend.add("app-v2", false);
+        let (link, _bus, ev) = wake_while_members_change_during_stop(&backend, &["app", "app-v2"]).await;
+        let waiter = spawn_waiter(&link);
+        open(&backend.stop_gate).await;
+        let settings = GroupSettings { idle_timeout: Duration::from_millis(100), ..awake_settings() };
+        link.spec_tx.send_replace(spec(&["app", "app-v2"], settings));
+        ev.send(ContainerEvent { id: "id-app-v2".into(), name: None, action: EventAction::Start }).unwrap();
+        // Half of the group has been running for longer than idle_timeout.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(link.handle.snapshot().sleeps_total, 1);
+        open(&backend.inspect_gate).await;
+        assert_eq!(outcome(waiter).await, WakeOutcome::Ready);
+    }
+
+    /// Containers start, but the group never becomes healthy.
+    fn unhealthy_settings(start_timeout: Duration) -> GroupSettings {
+        GroupSettings {
+            health: crate::config::HealthSpec::Tcp("127.0.0.1:1".into()),
+            start_timeout,
+            ..awake_settings()
+        }
+    }
+
+    /// A start that has failed and now hangs in the inspection after it, with a request
+    /// waiting for it.
+    async fn failed_start_being_inspected(backend: &Arc<MockBackend>) -> (TestActor, JoinHandle<WakeOutcome>) {
+        let settings = unhealthy_settings(Duration::from_millis(100));
+        let actor = setup_with(Arc::clone(backend), spec(&["app"], settings), NO_PERIODIC);
+        eventually("no first inspection", || backend.inspect_calls.load(Ordering::SeqCst) == 1).await;
+        close(&backend.inspect_gate);
+        let waiter = spawn_waiter(&actor.0);
+        // The health probe hangs until `start_timeout`, the look after it is the third.
+        eventually("no look", || backend.inspect_calls.load(Ordering::SeqCst) == 3).await;
+        (actor, waiter)
+    }
+
+    #[tokio::test]
+    async fn request_learns_of_the_failure_when_a_sleep_follows_at_once() {
+        let backend = MockBackend::with(&["app"], false);
+        let ((link, _bus, _ev), waiter) = failed_start_being_inspected(&backend).await;
+        let handle = &link.handle;
+        handle.request_sleep();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        open(&backend.inspect_gate).await;
+        let result = outcome(waiter).await;
+        assert!(matches!(&result, WakeOutcome::Failed(e) if e.contains("not ready")), "{result:?}");
+        assert_eq!(wait_state(handle, StateKind::Stopped).await.sleeps_total, 1);
+        // That failure is not the result of the next attempt.
+        link.spec_tx.send_replace(spec(&["app"], awake_settings()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(handle.wake_and_wait().await, WakeOutcome::Ready);
+    }
+
+    #[tokio::test]
+    async fn changes_do_not_prolong_the_look_after_a_failed_start() {
+        let backend = MockBackend::with(&["app"], false);
+        let ((link, _bus, ev), waiter) = failed_start_being_inspected(&backend).await;
+        let look = backend.inspect_gate.lock().unwrap().clone().unwrap();
+        // Any later inspection hangs on its own.
+        close(&backend.inspect_gate);
+        lose_events(&ev);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        backend.add("app-v2", true);
+        link.spec_tx.send_replace(spec(&["app-v2"], awake_settings()));
+        wait_snapshot(&link.handle, "no update", |s| s.members[0].name == "app-v2").await;
+        look.add_permits(100);
+        assert!(matches!(outcome(waiter).await, WakeOutcome::Failed(_)));
+        assert!(!link.handle.snapshot().members[0].running);
+        open(&backend.inspect_gate).await;
+        assert!(link.handle.snapshot().members[0].running, "replacement was not inspected");
+    }
+
+    #[tokio::test]
+    async fn replacement_during_the_look_after_a_failed_stop_is_not_started() {
+        let backend = MockBackend::with(&["app"], true);
+        backend.add("app-v2", true);
+        *backend.fail_stop.lock().unwrap() = Some("no".into());
+        let (link, _bus, _ev) = setup_with(Arc::clone(&backend), spec(&["app"], awake_settings()), NO_PERIODIC);
+        wait_state(&link.handle, StateKind::Running).await;
+        let calls = backend.inspect_calls.load(Ordering::SeqCst);
+        close(&backend.inspect_gate);
+        link.handle.request_sleep();
+        eventually("no look", || backend.inspect_calls.load(Ordering::SeqCst) > calls).await;
+        link.spec_tx.send_replace(spec(&["app-v2"], awake_settings()));
+        let waiter = spawn_waiter(&link);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        open(&backend.inspect_gate).await;
+        assert_eq!(outcome(waiter).await, WakeOutcome::Ready);
+        assert!(backend.start_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn hold_during_a_start_that_fails_stops_what_it_left_running() {
+        let backend = MockBackend::with(&["app"], false);
+        let settings = unhealthy_settings(Duration::from_millis(300));
+        let (link, _bus, _ev) = setup_with(Arc::clone(&backend), spec(&["app"], settings), NO_PERIODIC);
+        let waiter = spawn_waiter(&link);
+        wait_state(&link.handle, StateKind::Starting).await;
+        link.handle.hold();
+        assert_eq!(outcome(waiter).await, WakeOutcome::Held);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let snap = link.handle.snapshot();
+        assert_eq!((snap.state, snap.sleeps_total), (StateKind::Stopped, 1));
+        assert!(!backend.containers.lock().unwrap()["id-app"].running);
     }
 }

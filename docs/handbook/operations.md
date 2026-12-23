@@ -8,7 +8,7 @@
 | `sds status [--json] [--events]` | All groups with state, containers, last request, time left until sleep or, with [`busy_check`](configuration.md#busy-check), what keeps the group busy. |
 | `sds top` (alias `attach`) | Attach the terminal dashboard to the running daemon; `q` detaches, the daemon keeps running. `--demo` plays simulated groups instead (no daemon, no Docker). |
 | `sds wake <group> [--wait]` | Start a group; with `--wait` the command blocks until ready (non-zero exit code on failure). |
-| `sds sleep <group>` | Stop a group immediately. The next request wakes it again. |
+| `sds sleep <group>` | Stop a group immediately. The next request wakes it again. Ignored with a warning event while the group starts or while requests wait for it to wake; `sds hold` always applies. |
 | `sds hold <group>` | Stop a group and keep it stopped: neither requests nor `sds wake` start it. |
 | `sds release <group>` | Lift a hold. The group stays asleep until the next request. |
 | `sds check [--json]` | Validate configuration, Docker access and groups without a daemon. Exit code 1 on warnings. |
