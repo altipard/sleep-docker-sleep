@@ -110,9 +110,9 @@ impl GroupSnapshot {
     }
 
     /// Milliseconds until the idle timeout stops the group, relative to `now_epoch_ms`.
-    /// `None` unless the group is running.
+    /// `None` unless the group is running, and while load keeps it awake.
     pub fn sleeps_in_ms(&self, now_epoch_ms: u64) -> Option<u64> {
-        if self.state != StateKind::Running {
+        if self.state != StateKind::Running || self.busy.is_some() {
             return None;
         }
         let last = self.last_activity_ms.unwrap_or(self.state_since_ms).max(self.last_busy_ms.unwrap_or(0));

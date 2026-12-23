@@ -53,7 +53,8 @@ src/
 - No buffering of whole bodies in the native proxy; `copy_bidirectional` and hyper streams
   with backpressure over TCP.
 - With `busy_check`, an automatic stop needs a measurement without load that is at most one
-  interval (15 s) old and newer than the last request; a failed measurement postpones it.
+  interval (15 s) old and covers only time after the last request; a failed measurement
+  postpones it.
 - A measurement (`controller/usage.rs`) runs in its own task, one per group at a time. A
   state change drops it together with the counters it builds on, and a counter that went
   backwards gives no rate, so a restarted container never shows made-up values.

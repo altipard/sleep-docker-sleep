@@ -31,7 +31,11 @@ values in Docker; for them only the CPU counts. Containers that share a network
 more than once.
 
 Only running groups are measured. Containers left over from a failed or partial start are
-stopped after `idle_timeout` whatever they do.
+stopped after `idle_timeout` whatever they do. The same happens when one container of a
+running group ends, for example a one-off job next to the application: the group is no
+longer `running`, and the remaining containers are stopped after `idle_timeout` even under
+load, unless a request starts the whole group again before that. Leave containers that are
+meant to end out of the group.
 
 ## No config reload
 

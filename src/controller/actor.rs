@@ -143,9 +143,11 @@ pub(super) struct GroupActor {
     measurement: Option<JoinHandle<Vec<Reading>>>,
     /// Monotonic ms of the last measurement started in this run of the containers.
     measure_started_mono_ms: Option<u64>,
-    /// Start of the last measurement that gave a rate for every container; `None` after a
-    /// failed one.
-    measured_at_mono_ms: Option<u64>,
+    /// Start of the measurement that read the current baselines.
+    baseline_started_mono_ms: Option<u64>,
+    /// Starts of the two measurements behind the current rates, if every container has one;
+    /// `None` after a failure.
+    measured_window: Option<(u64, u64)>,
     measure_error: Option<String>,
     last_usage: Option<Usage>,
     /// Monotonic ms of the last measured load; only set with `busy_check`.
@@ -200,7 +202,8 @@ pub(super) fn spawn(
         transition: None,
         measurement: None,
         measure_started_mono_ms: None,
-        measured_at_mono_ms: None,
+        baseline_started_mono_ms: None,
+        measured_window: None,
         measure_error: None,
         last_usage: None,
         last_busy_mono_ms: None,
@@ -250,7 +253,11 @@ impl GroupActor {
                 },
                 ev = self.container_events.recv(), if events_open => match ev {
                     Ok(ev) => self.on_container_event(ev),
-                    Err(broadcast::error::RecvError::Lagged(_)) => self.reconcile().await,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // A restart may be among the lost events: its counters start over.
+                        self.reset_measurement();
+                        self.reconcile().await;
+                    }
                     Err(broadcast::error::RecvError::Closed) => {
                         // No more events: periodic reconciliation is the only observation left.
                         tracing::warn!(group = %self.spec.name, "container event stream closed; relying on reconciliation");
@@ -545,15 +552,16 @@ impl GroupActor {
     }
 
     /// Whether the resource usage allows an automatic stop. With `busy_check` that takes a
-    /// recent measurement without load. It must also be newer than the last request: with an
-    /// `idle_timeout` below the interval, an older one would miss the work that request began.
+    /// recent measurement without load. The rates are averages, so the whole time they cover
+    /// must lie after the last request: otherwise the quiet time before it hides the work it
+    /// began.
     fn measured_idle(&self, last_request: u64, now: u64) -> bool {
         if !self.spec.settings.busy_check {
             return true;
         }
         let max_age = u64::try_from(self.timing.measure_interval.as_millis()).unwrap_or(u64::MAX);
         self.busy().is_none()
-            && self.measured_at_mono_ms.is_some_and(|at| at >= last_request && now.saturating_sub(at) <= max_age)
+            && self.measured_window.is_some_and(|(from, to)| from >= last_request && now.saturating_sub(to) <= max_age)
     }
 
     // ----- measurement ------------------------------------------------------------------
@@ -599,7 +607,8 @@ impl GroupActor {
         }
         let usage = self.usage();
         self.last_usage = usage.or(self.last_usage);
-        self.measured_at_mono_ms = usage.and(self.measure_started_mono_ms);
+        self.measured_window = usage.and(self.baseline_started_mono_ms.zip(self.measure_started_mono_ms));
+        self.baseline_started_mono_ms = self.measure_started_mono_ms;
         if self.busy().is_some() {
             self.last_busy_mono_ms = Some(mono_ms());
         }
@@ -621,7 +630,8 @@ impl GroupActor {
             task.abort();
         }
         self.measure_started_mono_ms = None;
-        self.measured_at_mono_ms = None;
+        self.baseline_started_mono_ms = None;
+        self.measured_window = None;
         self.measure_error = None;
         for m in &mut self.members {
             m.sample = None;
@@ -1503,9 +1513,12 @@ pub(super) mod tests {
         // Load is not a request.
         assert_eq!(snap.requests_total, 0);
         assert!(snap.last_activity_ms.unwrap().abs_diff(requests_until) < 100);
-        assert!(snap.sleeps_in_ms(epoch_ms()).unwrap() > 0, "countdown follows the load");
+        assert_eq!(snap.sleeps_in_ms(epoch_ms()), None);
 
         backend.set_load(0);
+        let snap = wait_snapshot(handle, "still busy", |s| s.busy.is_none()).await;
+        assert_eq!(snap.state, StateKind::Running);
+        assert!(snap.sleeps_in_ms(epoch_ms()).unwrap() > 0, "countdown starts after the load");
         let snap = wait_state(handle, StateKind::Stopped).await;
         let quiet_ms = epoch_ms() - snap.last_busy_ms.unwrap();
         assert!(quiet_ms >= 1450, "slept {quiet_ms} ms after the last load");
@@ -1630,6 +1643,44 @@ pub(super) mod tests {
         assert_eq!(handle.snapshot().sleeps_total, 0, "still busy in every measurement");
         backend.set_load(0);
         wait_state(handle, StateKind::Stopped).await;
+    }
+
+    #[tokio::test]
+    async fn load_started_by_the_last_request_is_not_averaged_away() {
+        let backend = MockBackend::with(&["app"], true);
+        let settings = GroupSettings { idle_timeout: Duration::from_millis(100), ..busy_settings() };
+        let (link, _bus, _ev) = setup(Arc::clone(&backend), spec(&["app"], settings));
+        let handle = &link.handle;
+        wait_state(handle, StateKind::Running).await;
+        // Requests keep the group awake until right before the third measurement.
+        let mut second = None;
+        while second.is_none_or(|at: Instant| at.elapsed() < Duration::from_millis(370)) {
+            handle.touch();
+            if second.is_none() && backend.stats_calls.lock().unwrap().len() >= 2 {
+                second = Some(Instant::now());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // The last one starts a job at twice the threshold. The third measurement sees it for
+        // a few ms of its 400 ms only.
+        handle.touch();
+        backend.set_load(100);
+        let snap = wait_snapshot(handle, "neither busy nor stopped", |s| s.busy.is_some() || s.sleeps_total > 0).await;
+        assert_eq!((snap.state, snap.sleeps_total), (StateKind::Running, 0));
+    }
+
+    #[tokio::test]
+    async fn lost_events_drop_the_measurement() {
+        let backend = MockBackend::with(&["app"], true);
+        let settings = GroupSettings { idle_timeout: Duration::from_secs(60), ..busy_settings() };
+        let (link, _bus, ev) = setup(Arc::clone(&backend), spec(&["app"], settings));
+        wait_snapshot(&link.handle, "not measured", |s| s.usage.is_some()).await;
+        // More than the channel holds, without letting the actor read in between.
+        for _ in 0..40 {
+            ev.send(ContainerEvent { id: "id-other".into(), name: None, action: EventAction::Start }).unwrap();
+        }
+        let snap = wait_snapshot(&link.handle, "old usage kept", |s| s.usage.is_none()).await;
+        assert_eq!(snap.state, StateKind::Running);
     }
 
     #[tokio::test]
